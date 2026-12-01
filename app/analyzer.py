@@ -71,6 +71,14 @@ OPINION_MARKERS = {
 }
 _OPINION_RES = {name: re.compile(rx, re.IGNORECASE) for name, rx in OPINION_MARKERS.items()}
 
+MATRIX_SUBS = 5
+ERA_MIN_ITEMS = 15
+ERA_NAMES = ("early", "mid", "recent")
+ERA_OPINIONS = 4
+ERA_OPINION_CHARS = 400
+DIGEST_ITEM_CHARS = 500
+_USER_MENTION_RE = re.compile(r"(?<![\w/])/?u/[A-Za-z0-9_-]{3,20}\b")
+
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
 _SENTENCE_END_RE = re.compile(r"[.!?]+")
@@ -121,7 +129,12 @@ def _sample_key(item: dict) -> str:
     return item.get("permalink") or f"{item.get('subreddit')}|{(item.get('text') or item.get('body') or '')[:80]}"
 
 
-def _opinion_samples(public: list[dict], exclude: set[str]) -> list[dict]:
+def _opinion_samples(
+    public: list[dict],
+    exclude: set[str],
+    limit: int = OPINION_LIMIT,
+    chars: int = OPINION_EXCERPT_CHARS,
+) -> list[dict]:
     """Argument-dense public items, ranked by long-form first, then distinct
     value markers (+1 for quoting someone to rebut), then length. Items already
     shown as top- or lowest-scoring are skipped for a broader cross-section."""
@@ -131,7 +144,7 @@ def _opinion_samples(public: list[dict], exclude: set[str]) -> list[dict]:
             continue
         text = item["text"]
         markers = [name for name, rx in _OPINION_RES.items() if rx.search(text)]
-        rebuttal = any(ln.lstrip().startswith(">") for ln in text.splitlines())
+        rebuttal = _has_rebuttal(text)
         signal = len(markers) + (1 if rebuttal else 0)
         if not signal:
             continue
@@ -140,10 +153,10 @@ def _opinion_samples(public: list[dict], exclude: set[str]) -> list[dict]:
     ranked.sort(key=lambda r: r[0], reverse=True)
 
     out = []
-    for _, item, markers, rebuttal in ranked[:OPINION_LIMIT]:
+    for _, item, markers, rebuttal in ranked[:limit]:
         text = " ".join(item["text"].split())
-        if len(text) > OPINION_EXCERPT_CHARS:
-            text = text[:OPINION_EXCERPT_CHARS].rstrip() + "…"
+        if len(text) > chars:
+            text = text[:chars].rstrip() + "…"
         out.append({
             "kind": item["kind"],
             "subreddit": item["subreddit"],
@@ -208,9 +221,126 @@ def _behavioral_anomalies(comments: list[dict], submissions: list[dict]) -> dict
 
 
 def _own_words(text: str) -> str:
-    """Drop quoted lines (> ...) and URLs so style reflects the author's voice."""
+    """Drop quoted lines (> ...), URLs and u/ mentions so style reflects the
+    author's voice and phrase stats never carry other people's usernames."""
     kept = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
-    return _URL_RE.sub(" ", "\n".join(kept))
+    return _USER_MENTION_RE.sub(" ", _URL_RE.sub(" ", "\n".join(kept)))
+
+
+def redact_mentions(text: str) -> str:
+    return _USER_MENTION_RE.sub("u/[user]", text or "")
+
+
+def _ngrams(tokens: list[str], n: int) -> set[str]:
+    """Distinct n-grams ending on a content word: keeps "i think" and
+    "to be fair", drops filler like "of the". A set, so callers count each
+    phrase once per item and one repetitive comment can't dominate."""
+    return {
+        " ".join(tokens[i:i + n])
+        for i in range(len(tokens) - n + 1)
+        if tokens[i + n - 1] not in STOPWORDS
+    }
+
+
+def _own_tokens(text: str) -> list[str]:
+    return _TOKEN_RE.findall(_own_words(text).lower())
+
+
+def _has_rebuttal(text: str) -> bool:
+    return any(ln.lstrip().startswith(">") for ln in text.splitlines())
+
+
+def _has_marker(text: str) -> bool:
+    return any(rx.search(text) for rx in _OPINION_RES.values())
+
+
+def _avg(values: list[float], places: int = 1) -> float:
+    return round(sum(values) / len(values), places) if values else 0.0
+
+
+def _top_phrases(token_lists: list[list[str]], k: int = 3) -> list[dict]:
+    counter: Counter = Counter()
+    for tokens in token_lists:
+        counter.update(_ngrams(tokens, 2) | _ngrams(tokens, 3))
+    # Most frequent first; on ties prefer the longer, more specific phrase.
+    ranked = sorted(counter.items(), key=lambda kv: (-kv[1], -len(kv[0].split()), kv[0]))
+    return [{"phrase": g, "count": c} for g, c in ranked if c >= 2][:k]
+
+
+def _subreddit_matrix(public: list[dict]) -> list[dict]:
+    """How tone and argument habits differ across the top public communities."""
+    by_sub: dict[str, list[dict]] = defaultdict(list)
+    for item in public:
+        by_sub[item["subreddit"]].append(item)
+    top = sorted(by_sub.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))[:MATRIX_SUBS]
+
+    rows = []
+    for name, items in top:
+        tokens = [_own_tokens(i["text"]) for i in items]
+        n = len(items)
+        rows.append({
+            "subreddit": name,
+            "items": n,
+            "avg_score": _avg([i["score"] for i in items]),
+            "avg_words": _avg([len(t) for t in tokens]),
+            "argument_marker_rate": round(sum(_has_marker(i["text"]) for i in items) / n, 3),
+            "quote_rebuttal_rate": round(sum(_has_rebuttal(i["text"]) for i in items) / n, 3),
+            "top_phrases": _top_phrases(tokens),
+        })
+    return rows
+
+
+def _day(ts: float) -> str:
+    return _utc(ts).date().isoformat()
+
+
+def _chronological_eras(public: list[dict]) -> list[dict]:
+    """Early / mid / recent thirds of the public timeline (needs 15+ dated items)."""
+    timeline = sorted((i for i in public if i["created_utc"]), key=lambda i: i["created_utc"])
+    n = len(timeline)
+    if n < ERA_MIN_ITEMS:
+        return []
+    bounds = [round(k * n / 3) for k in range(4)]
+    eras = []
+    for k, name in enumerate(ERA_NAMES):
+        items = timeline[bounds[k]:bounds[k + 1]]
+        start, end = items[0]["created_utc"], items[-1]["created_utc"]
+        span_days = max(1.0, (end - start) / 86400)
+        subs = Counter(i["subreddit"] for i in items).most_common(3)
+        eras.append({
+            "era": name,
+            "start_date": _day(start),
+            "end_date": _day(end),
+            "items": len(items),
+            "items_per_day": round(len(items) / span_days, 2),
+            "avg_score": _avg([i["score"] for i in items]),
+            "avg_words": _avg([len(_own_tokens(i["text"])) for i in items]),
+            "top_subreddits": [{"name": s, "items": c} for s, c in subs],
+            "opinion_samples": _opinion_samples(items, set(), limit=ERA_OPINIONS, chars=ERA_OPINION_CHARS),
+        })
+    return eras
+
+
+def digest_items(raw: dict) -> list[dict]:
+    """Every public item, oldest first, for the full-archive digest pass.
+
+    Same exclusions as the summary packet: no deleted/removed text, no
+    timestamps finer than a date (no hour-of-day), and other users' u/
+    mentions redacted. Never sent to the browser."""
+    public = _public_items(raw.get("comments") or [], raw.get("submissions") or [])
+    out = []
+    for item in sorted(public, key=lambda i: i["created_utc"]):
+        text = redact_mentions(" ".join(item["text"].split()))
+        if len(text) > DIGEST_ITEM_CHARS:
+            text = text[:DIGEST_ITEM_CHARS].rstrip() + "…"
+        out.append({
+            "date": _day(item["created_utc"]) if item["created_utc"] else None,
+            "subreddit": item["subreddit"],
+            "kind": item["kind"],
+            "score": item["score"],
+            "text": text,
+        })
+    return out
 
 
 def _stylometry(public: list[dict]) -> dict:
@@ -219,7 +349,7 @@ def _stylometry(public: list[dict]) -> dict:
     sentences = questions = exclaims = words = caps = quoted = 0
 
     for item in public:
-        if any(ln.lstrip().startswith(">") for ln in item["text"].splitlines()):
+        if _has_rebuttal(item["text"]):
             quoted += 1
         text = _own_words(item["text"])
         tokens = _TOKEN_RE.findall(text.lower())
@@ -230,14 +360,7 @@ def _stylometry(public: list[dict]) -> dict:
         questions += sum(1 for e in ends if "?" in e)
         exclaims += sum(1 for e in ends if "!" in e)
         for n, counter in grams.items():
-            # A phrase must end on a content word: keeps "i think" and
-            # "to be fair", drops filler like "of the". Counted once per item
-            # so a single repetitive comment can't dominate.
-            counter.update({
-                " ".join(tokens[i:i + n])
-                for i in range(len(tokens) - n + 1)
-                if tokens[i + n - 1] not in STOPWORDS
-            })
+            counter.update(_ngrams(tokens, n))
 
     def top(counter: Counter, k: int) -> list[dict]:
         return [{"phrase": g, "count": c} for g, c in counter.most_common() if c >= 2][:k]
@@ -385,6 +508,9 @@ def analyze(raw: dict) -> dict:
         "interactions": _interactions(raw, ranked_subs),
         "controversial_samples": controversial,
         "opinion_samples": opinions,
+        "subreddit_matrix": _subreddit_matrix(public),
+        "chronological_eras": _chronological_eras(public),
+        "public_item_count": len(public),
         "behavioral_anomalies": _behavioral_anomalies(comments, submissions),
         "stylometry": _stylometry(public),
         "arctic_down": bool(raw.get("arctic_down")),

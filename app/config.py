@@ -10,5 +10,14 @@ class Settings(BaseSettings):
     claude_model: str = "sonnet"
     claude_timeout: float = 30.0
 
+    # Two-pass digest for large accounts: Haiku condenses chronological chunks
+    # of the whole public archive (concurrently), then Sonnet writes the report.
+    claude_map_model: str = "haiku"
+    claude_map_timeout: float = 20.0
+    claude_map_concurrency: int = 3
+    digest_threshold: int = 120     # public items; at or below this, single pass
+    digest_chunk_size: int = 150
+    digest_max_chunks: int = 6
+
 
 settings = Settings()

@@ -45,14 +45,19 @@ function renderMarkdown(md) {
   return out.join("");
 }
 
-function setSummary(text, source, pending = false, note = "") {
+const PENDING_LABEL = {
+  single: "Sonnet is generating the deep profile… showing the stats sketch meanwhile",
+  two_pass: "Analyzing full archive across chronological passes… (Haiku digests → Sonnet report)",
+};
+
+function setSummary(text, source, pending = false, note = "", mode = "single") {
   const el = document.getElementById("summary");
   const label = document.getElementById("summary-source");
   el.innerHTML = renderMarkdown(text);
   el.classList.toggle("is-pending", pending);
   label.classList.toggle("pending", pending);
   label.textContent = pending
-    ? "Sonnet is generating the deep profile… showing the stats sketch meanwhile"
+    ? PENDING_LABEL[mode] || PENDING_LABEL.single
     : (source === "claude" ? "claude narrative (local CLI)" : "stats sketch") + (note ? ` · ${note}` : "");
 }
 
@@ -62,11 +67,15 @@ async function loadDeferredSummary(id, myRun) {
     const data = await res.json();
     if (myRun !== runId) return;
     if (!res.ok) throw new Error(data.detail || "summary failed");
+    const d = data.digest;
+    const coverage = d && data.summary_source === "claude"
+      ? `full archive: ${d.chunks_ok}/${d.chunks_total} chunks, ${fmt.format(d.items_digested)} of ${fmt.format(d.public_items)} items`
+      : "";
     setSummary(
       data.summary,
       data.summary_source,
       false,
-      data.summary_source === "claude" ? "" : "Claude unavailable or timed out"
+      data.summary_source === "claude" ? coverage : "Claude unavailable or timed out"
     );
   } catch {
     if (myRun !== runId) return;
@@ -148,7 +157,7 @@ function render(data) {
   document.getElementById("removal").innerHTML =
     badge("deleted_by_user", "Deleted by user") + badge("removed_by_mod", "Removed by mod");
 
-  setSummary(data.summary, data.summary_source, data.summary_pending);
+  setSummary(data.summary, data.summary_source, data.summary_pending, "", data.summary_mode);
 
   const maxItems = Math.max(1, ...p.subreddits.map((s) => s.items));
   document.getElementById("subs").innerHTML = p.subreddits
@@ -237,6 +246,42 @@ function render(data) {
   document.getElementById("phrases").innerHTML = phrases.length
     ? phrases.map((ph) => `<li>${escapeHtml(ph.phrase)} ${ph.count}</li>`).join("")
     : `<li>No recurring phrases yet.</li>`;
+
+  const pct = (x) => `${Math.round((x || 0) * 100)}%`;
+  const matrix = p.subreddit_matrix || [];
+  document.getElementById("matrix").innerHTML = matrix.length
+    ? `<thead><tr><th>Community</th><th>Items</th><th>Avg score</th><th>Avg words</th>` +
+      `<th>Argument</th><th>Rebuttal</th><th>Top phrases</th></tr></thead><tbody>` +
+      matrix.map((r) => `<tr>
+          <td>r/${escapeHtml(r.subreddit)}</td>
+          <td>${fmt.format(r.items)}</td>
+          <td class="${r.avg_score < 0 ? "score-neg" : ""}">${r.avg_score}</td>
+          <td>${r.avg_words}</td>
+          <td>${pct(r.argument_marker_rate)}</td>
+          <td>${pct(r.quote_rebuttal_rate)}</td>
+          <td class="phrases">${(r.top_phrases || []).map((ph) => escapeHtml(ph.phrase)).join(" · ") || "—"}</td>
+        </tr>`).join("") + "</tbody>"
+    : `<tbody><tr><td>No public items to compare.</td></tr></tbody>`;
+
+  const eras = p.chronological_eras || [];
+  document.getElementById("eras").innerHTML = eras.length
+    ? eras.map((e) => `<article class="era">
+        <h4>${escapeHtml(e.era)}</h4>
+        <p class="range">${e.start_date} → ${e.end_date}</p>
+        <dl>
+          <dt>Items</dt><dd>${fmt.format(e.items)}</dd>
+          <dt>Per day</dt><dd>${e.items_per_day}</dd>
+          <dt>Avg score</dt><dd class="${e.avg_score < 0 ? "score-neg" : ""}">${e.avg_score}</dd>
+          <dt>Avg words</dt><dd>${e.avg_words}</dd>
+        </dl>
+        <div class="sub">${(e.top_subreddits || []).map((s) => `r/${escapeHtml(s.name)} (${s.items})`).join(" · ")}</div>
+        ${(e.opinion_samples || []).length ? `<details>
+          <summary>${e.opinion_samples.length} argument excerpt${e.opinion_samples.length > 1 ? "s" : ""}</summary>
+          ${e.opinion_samples.map((o) => `<blockquote><span class="sub">r/${escapeHtml(o.subreddit)} · ${o.score}</span>` +
+            `<a href="${escapeHtml(o.permalink || "#")}" target="_blank" rel="noreferrer">${escapeHtml(o.text)}</a></blockquote>`).join("")}
+        </details>` : ""}
+      </article>`).join("")
+    : `<p class="empty">Needs at least 15 public items to compare eras (this sample has ${p.public_item_count ?? 0}).</p>`;
 
   const ix = p.interactions || {};
   document.getElementById("interactions").innerHTML = rankedList(

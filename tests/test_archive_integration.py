@@ -580,7 +580,8 @@ def test_claude_success_pipes_packet_over_stdin_only(claude_on, tmp_path):
 
     packet = json.loads(rec["stdin"])
     assert set(packet) == {"account", "top_subreddits", "top_scoring", "lowest_scoring",
-                           "opinion_samples", "anomalies", "removal_rates", "stylometry"}
+                           "opinion_samples", "anomalies", "removal_rates", "stylometry",
+                           "subreddit_matrix", "chronological_eras"}
     assert INJECTION in rec["stdin"]                             # delivered as data
     assert packet["lowest_scoring"][0]["score"] == -9
 
@@ -790,3 +791,289 @@ def test_pending_store_is_bounded(client, claude_on):
     for _ in range(main.PENDING_MAX + 5):
         client.get("/api/demo?defer_summary=true")
     assert len(main._pending) == main.PENDING_MAX
+
+
+# ─── subreddit matrix ────────────────────────────────────────────────────────
+
+def test_subreddit_matrix_top5_public_stats():
+    comments = []
+    for sub, n in [("a", 6), ("b", 5), ("c", 4), ("d", 3), ("e", 2), ("f", 1)]:
+        comments += [_c(len(comments), 10, sub=sub, body="plain words here") for _ in range(n)]
+    # Shape "a": scores, an argument marker, a rebuttal, and a repeated phrase.
+    comments[0].update(body="I disagree, to be fair it works well", score=-4)
+    comments[1].update(body="> quoted claim\nto be fair it works", score=0)
+    comments.append(_c(900, 999, sub="f", status="removed_by_mod"))  # doesn't count
+    comments.append(_c(901, 999, sub="f", status="deleted_by_user"))
+
+    m = analyzer.analyze({"comments": comments})["subreddit_matrix"]
+    assert [r["subreddit"] for r in m] == ["a", "b", "c", "d", "e"]
+    a = m[0]
+    assert a["items"] == 6
+    assert a["avg_score"] == round((-4 + 0 + 10 * 4) / 6, 1)
+    assert a["argument_marker_rate"] == round(1 / 6, 3)
+    assert a["quote_rebuttal_rate"] == round(1 / 6, 3)
+    # "plain words here" x4 outranks "to be fair" x2; on equal counts the longer phrase wins.
+    assert [p["phrase"] for p in a["top_phrases"]] == ["plain words here", "plain words", "words here"]
+    assert m[1]["top_phrases"][0] == {"phrase": "plain words here", "count": 5}
+    # Quoted line excluded from word counts: "to be fair it works" = 5 words.
+    assert m[1]["avg_words"] == 3.0
+
+
+def test_subreddit_matrix_empty_and_in_packet():
+    assert analyzer.analyze({"comments": []})["subreddit_matrix"] == []
+    p = analyzer.analyze({"comments": [_c(1, 2, sub="x")]})
+    assert summarizer.build_packet(p)["subreddit_matrix"][0]["subreddit"] == "x"
+
+
+# ─── chronological eras ──────────────────────────────────────────────────────
+
+def _timeline(n, start=1_600_000_000, step_days=1, **kw):
+    return [_c(i, i, ts=start + i * step_days * DAY, **kw) for i in range(n)]
+
+
+def test_eras_need_15_public_items():
+    assert analyzer.analyze({"comments": _timeline(14)})["chronological_eras"] == []
+    # Removed items don't count toward the threshold.
+    comments = _timeline(14) + [_c(99, 1, status="removed_by_mod", ts=1_700_000_000)]
+    assert analyzer.analyze({"comments": comments})["chronological_eras"] == []
+    eras = analyzer.analyze({"comments": _timeline(15)})["chronological_eras"]
+    assert [e["era"] for e in eras] == ["early", "mid", "recent"]
+    assert [e["items"] for e in eras] == [5, 5, 5]
+
+
+def test_eras_split_thirds_with_stats():
+    comments = _timeline(16, step_days=2)
+    for c in comments[11:]:
+        c["subreddit"] = "later"
+    eras = analyzer.analyze({"comments": comments})["chronological_eras"]
+    assert [e["items"] for e in eras] == [5, 6, 5]
+    early, mid, recent = eras
+    assert (early["start_date"], early["end_date"]) == ("2020-09-13", "2020-09-21")
+    assert early["items_per_day"] == round(5 / 8, 2)
+    assert early["avg_score"] == 2.0                       # scores 0..4
+    assert recent["top_subreddits"] == [{"name": "later", "items": 5}]
+    assert mid["avg_words"] == 3.0                         # "comment number N"
+
+
+def test_eras_opinion_samples_capped():
+    comments = _timeline(30, body=LONG_ARG * 2)
+    eras = analyzer.analyze({"comments": comments})["chronological_eras"]
+    for e in eras:
+        assert len(e["opinion_samples"]) == analyzer.ERA_OPINIONS
+        assert all(len(o["text"]) <= analyzer.ERA_OPINION_CHARS + 1 for o in e["opinion_samples"])
+    packet_era = summarizer.build_packet(analyzer.analyze({"comments": comments}))["chronological_eras"][0]
+    assert set(packet_era["opinion_samples"][0]) == {"subreddit", "score", "markers", "text"}
+
+
+# ─── digest items ────────────────────────────────────────────────────────────
+
+def test_digest_items_public_chronological_redacted():
+    comments = [
+        _c(2, 1, ts=1_600_100_000, body="later reply to u/Some_Person and /u/other-guy about /r/python"),
+        _c(1, 1, ts=1_600_000_000, body="earlier " + "x" * 800),
+        _c(3, 1, ts=1_600_200_000, body="gone", status="deleted_by_user"),
+    ]
+    items = analyzer.digest_items({"comments": comments})
+    assert [i["text"][:7] for i in items] == ["earlier", "later r"]
+    assert items[0]["date"] == "2020-09-13" and set(items[0]) == {"date", "subreddit", "kind", "score", "text"}
+    assert len(items[0]["text"]) <= analyzer.DIGEST_ITEM_CHARS + 1
+    assert "Some_Person" not in items[1]["text"] and "other-guy" not in items[1]["text"]
+    assert items[1]["text"].count("u/[user]") == 2 and "/r/python" in items[1]["text"]
+
+
+# ─── two-pass haiku -> sonnet digest ─────────────────────────────────────────
+
+PIPELINE = r"""import json, os, sys, time, uuid
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+prompt = args[args.index("--system-prompt") + 1]
+data = sys.stdin.read()
+start = time.time()
+packet = json.loads(data)
+fail = set(os.environ.get("FAIL_CHUNKS", "").split(","))
+slow = set(os.environ.get("SLOW_CHUNKS", "").split(","))
+if model == "haiku":
+    n = str(packet["chunk"])
+    if n in slow:
+        time.sleep(10)
+    time.sleep(float(os.environ.get("MAP_DELAY", "0")))
+    if n in fail:
+        sys.exit(1)
+    if os.environ.get("NOJSON") == n:
+        out = "Here are some notes for chunk " + n
+    else:
+        out = json.dumps({"arguments": ["chunk %s argument" % n], "expertise": [], "friction": [], "quotes": []})
+else:
+    if os.environ.get("SONNET_FAIL"):
+        sys.exit(1)
+    out = "## Recurring Arguments & Positions\nFrom %d digests." % len(packet.get("archive_digests", []))
+rec = {"model": model, "argv": args, "cwd": os.getcwd(), "stdin": data, "start": start, "end": time.time()}
+json.dump(rec, open(os.path.join(os.environ["FAKE_CLAUDE_DIR"], uuid.uuid4().hex + ".json"), "w"))
+print(out)
+"""
+
+
+@pytest.fixture
+def pipeline(monkeypatch, tmp_path):
+    logdir = tmp_path / "calls"
+    logdir.mkdir()
+    monkeypatch.setattr(summarizer.settings, "claude_enabled", True)
+    monkeypatch.setattr(summarizer.settings, "claude_bin", _fake_claude(tmp_path, PIPELINE))
+    monkeypatch.setattr(summarizer.settings, "claude_timeout", 10.0)
+    monkeypatch.setattr(summarizer.settings, "claude_map_timeout", 5.0)
+    monkeypatch.setenv("FAKE_CLAUDE_DIR", str(logdir))
+
+    def calls(model=None):
+        recs = [json.loads(f.read_text()) for f in logdir.iterdir()]
+        return sorted((r for r in recs if model in (None, r["model"])), key=lambda r: r["start"])
+    return calls
+
+
+def _big_raw(n, **kw):
+    subs = ["python", "rust", "go"]
+    comments = [_c(i, i % 7 - 2, sub=subs[i % 3], ts=1_600_000_000 + i * DAY,
+                   body=f"item {i} talks to u/Third_Party about tooling", **kw) for i in range(n)]
+    comments.append(_c(9999, 50, ts=1_600_000_000, body="SECRET removed text", status="removed_by_mod"))
+    return {"username": "someone", "comments": comments}
+
+
+def _run(raw):
+    return summarizer.summarize_detail(analyzer.analyze(raw), analyzer.digest_items(raw))
+
+
+def test_summary_mode_threshold():
+    assert summarizer.summary_mode(None) == "single"
+    assert summarizer.summary_mode([{}] * 120) == "single"
+    assert summarizer.summary_mode([{}] * 121) == "two_pass"
+
+
+def test_chunking_sizes_and_cap():
+    sizes = lambda n: [len(c) for c in summarizer.chunk_items([{"i": i} for i in range(n)])]
+    assert sizes(0) == []
+    assert sizes(121) == [121]
+    assert sizes(300) == [150, 150]
+    assert sizes(320) == [150, 170]                  # small tail folded into last chunk
+    assert sizes(350) == [150, 150, 50]              # 50 >= 150 // 3 stays its own chunk
+    assert sizes(1000) == [167] * 5 + [165]          # capped at 6: chunks grow instead
+    assert sum(sizes(2000)) == 2000 and len(sizes(2000)) == 6
+
+
+def test_small_account_stays_single_pass(pipeline):
+    r = _run(_big_raw(120))
+    assert r["summary_mode"] == "single" and r["digest"] is None
+    assert [c["model"] for c in pipeline()] == ["sonnet"]
+
+
+def test_two_pass_haiku_then_sonnet(pipeline):
+    r = _run(_big_raw(300))
+    assert r["summary_source"] == "claude" and r["summary_mode"] == "two_pass"
+    assert r["summary"] == "## Recurring Arguments & Positions\nFrom 2 digests."
+    assert r["digest"] == {"public_items": 300, "chunks_total": 2, "chunks_ok": 2, "items_digested": 300}
+
+    maps, final = pipeline("haiku"), pipeline("sonnet")
+    assert len(maps) == 2 and len(final) == 1
+    assert max(m["end"] for m in maps) <= final[0]["start"]     # reduce runs after map
+
+    for m in maps:
+        argv = m["argv"]
+        assert argv[argv.index("--model") + 1] == "haiku"
+        assert argv[argv.index("--tools") + 1] == ""
+        assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
+        assert argv[argv.index("--system-prompt") + 1] == summarizer.MAP_SYSTEM_PROMPT
+        assert "Third_Party" not in m["stdin"] and "SECRET" not in m["stdin"]
+        assert "item " not in " ".join(argv)                        # untrusted text never in argv
+        assert not os.path.exists(m["cwd"])
+        items = json.loads(m["stdin"])["items"]
+        assert all(len(i["date"]) == 10 for i in items)             # date only, no hour
+    chunk1 = json.loads(maps[0]["stdin"]) if json.loads(maps[0]["stdin"])["chunk"] == 1 else json.loads(maps[1]["stdin"])
+    assert chunk1["items"][0]["text"].startswith("item 0 ")         # chronological
+
+    packet = json.loads(final[0]["stdin"])
+    assert [d["chunk"] for d in packet["archive_digests"]] == [1, 2]
+    assert packet["archive_digests"][0]["digest"]["arguments"] == ["chunk 1 argument"]
+    assert packet["archive_coverage"]["chunks_ok"] == 2
+    for key in ("subreddit_matrix", "chronological_eras", "top_scoring", "lowest_scoring", "opinion_samples"):
+        assert key in packet
+    assert "SECRET" not in final[0]["stdin"]
+    assert "Third_Party" not in final[0]["stdin"] and "third party" not in final[0]["stdin"].lower()
+    assert "u/[user]" in final[0]["stdin"]
+
+
+def test_partial_chunk_failure_and_timeout_are_skipped(pipeline, monkeypatch):
+    monkeypatch.setenv("FAIL_CHUNKS", "2")
+    monkeypatch.setenv("SLOW_CHUNKS", "3")
+    monkeypatch.setattr(summarizer.settings, "claude_map_timeout", 1.0)
+    r = _run(_big_raw(400))
+    assert r["summary_source"] == "claude"
+    assert r["digest"] == {"public_items": 400, "chunks_total": 3, "chunks_ok": 1, "items_digested": 150}
+    packet = json.loads(pipeline("sonnet")[0]["stdin"])
+    assert [d["chunk"] for d in packet["archive_digests"]] == [1]
+    assert packet["opinion_samples"] is not None and packet["top_scoring"]["comments"]
+
+
+def test_all_chunks_fail_still_reduces(pipeline, monkeypatch):
+    monkeypatch.setenv("FAIL_CHUNKS", "1,2")
+    r = _run(_big_raw(300))
+    assert r["summary_source"] == "claude" and r["summary"].endswith("From 0 digests.")
+    assert r["digest"]["chunks_ok"] == 0
+
+
+def test_sonnet_failure_falls_back_to_sketch(pipeline, monkeypatch):
+    monkeypatch.setenv("SONNET_FAIL", "1")
+    r = _run(_big_raw(300))
+    assert r["summary_source"] == "heuristic" and "statistical sketch" in r["summary"]
+    assert r["summary_mode"] == "two_pass"
+
+
+def test_non_json_digest_is_kept_as_notes(pipeline, monkeypatch):
+    monkeypatch.setenv("NOJSON", "1")
+    _run(_big_raw(300))
+    digests = json.loads(pipeline("sonnet")[0]["stdin"])["archive_digests"]
+    assert digests[0]["digest"] == {"notes": "Here are some notes for chunk 1"}
+
+
+def test_map_concurrency_capped_at_three(pipeline, monkeypatch):
+    monkeypatch.setenv("MAP_DELAY", "0.4")
+    r = _run(_big_raw(900))
+    assert r["digest"]["chunks_total"] == 6 and r["digest"]["chunks_ok"] == 6
+    spans = [(m["start"], m["end"]) for m in pipeline("haiku")]
+    peak = max(sum(1 for s, e in spans if s <= t < e) for t, _ in spans)
+    assert 2 <= peak <= 3
+
+
+def test_parse_digest_strips_code_fences():
+    assert summarizer._parse_digest('```json\n{"arguments": ["a"]}\n```') == {"arguments": ["a"]}
+    assert summarizer._parse_digest("[1, 2]") == {"notes": "[1, 2]"}
+
+
+def test_reduce_prompt_explains_new_packet_fields():
+    for key in ("subreddit_matrix", "chronological_eras", "archive_digests"):
+        assert key in summarizer.SYSTEM_PROMPT
+    assert "Do NOT record names, usernames" in summarizer.MAP_SYSTEM_PROMPT
+
+
+def test_api_deferred_two_pass(client, pipeline, monkeypatch):
+    raw = _big_raw(300)
+    raw.update(sources=["Arctic Shift"], arctic_down=False)
+    monkeypatch.setattr("app.main.fetch_account", lambda *a, **kw: raw)
+    data = client.post("/api/analyze?defer_summary=true", json={"username": "someone"}).json()
+    assert data["summary_pending"] and data["summary_mode"] == "two_pass"
+    # The full archive stays server-side: the browser only gets the sampled excerpts.
+    assert json.dumps(data).count("talks to") < 60
+    later = client.get(f"/api/summary/{data['summary_id']}").json()
+    assert later["summary_source"] == "claude" and later["digest"]["chunks_ok"] == 2
+
+
+def test_api_small_account_reports_single_mode(client, claude_on):
+    claude_on()
+    data = client.post("/api/analyze?defer_summary=true", json={"username": "test_user"}).json()
+    assert data["summary_mode"] == "single"
+
+
+def test_mentions_never_reach_phrase_stats_or_packet():
+    comments = [_c(i, i, ts=1_600_000_000 + i * DAY, body=f"thanks u/Third_Party for item {i}, I believe it works")
+                for i in range(20)]
+    p = analyzer.analyze({"comments": comments})
+    blob = json.dumps(summarizer.build_packet(p)).lower()
+    assert "third" not in blob and "u/[user]" in blob
+    assert not any("third" in ph["phrase"] for ph in p["stylometry"]["top_bigrams"] + p["stylometry"]["top_trigrams"])
