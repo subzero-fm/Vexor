@@ -8,11 +8,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.analyzer import analyze
-from app.config import settings
 from app.demo import demo_raw
 from app.account import ArchiveUnavailable, fetch_account
 from app.archive import DEFAULT_MAX_PAGES, MAX_PAGES_CAP, normalize_username
-from app.summarizer import llm_summary
+from app.summarizer import claude_path, llm_summary
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="redditor-profile", version="0.1.0")
@@ -36,7 +35,7 @@ def health():
     return {
         "ok": True,
         "data_source": "archives",
-        "llm_configured": bool(settings.openai_api_key),
+        "claude_available": claude_path() is not None,
     }
 
 
@@ -44,7 +43,6 @@ def health():
 def demo():
     profile = analyze(demo_raw())
     summary, source = llm_summary(profile)
-    profile.pop("llm_excerpt", None)
     return {"profile": profile, "summary": summary, "summary_source": source, "demo": True}
 
 
@@ -59,7 +57,6 @@ def analyze_user(
         raw = fetch_account(body.username, pages=pages if pages is not None else body.pages)
         profile = analyze(raw)
         summary, source = llm_summary(profile)
-        profile.pop("llm_excerpt", None)
         return {"profile": profile, "summary": summary, "summary_source": source, "demo": False}
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -41,6 +41,155 @@ def _domain(url: str) -> str | None:
 
 
 TOP_INTERACTIONS = 15
+CONTROVERSIAL_LIMIT = 10
+DORMANCY_DAYS = 60
+SHIFT_MIN_WINDOW = 10        # items per window when looking for subreddit shifts
+SHIFT_MAX_WINDOWS = 8
+SHIFT_PRIOR_SHARE = 0.15     # new primary sub had < 15% of the previous window
+EXCERPT_CHARS = 300
+
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
+_SENTENCE_END_RE = re.compile(r"[.!?]+")
+
+
+def _iso(ts: float | None) -> str | None:
+    return _utc(ts).isoformat() if ts else None
+
+
+def _public_items(comments: list[dict], submissions: list[dict]) -> list[dict]:
+    """Still-public items as uniform records. Deleted/removed items are left out
+    so nothing the author (or a moderator) took down is resurfaced."""
+    out = []
+    for c in comments:
+        if (c.get("removal_status") or "active") != "active":
+            continue
+        out.append({"kind": "comment", "text": c.get("body") or "", **_meta(c)})
+    for s in submissions:
+        if (s.get("removal_status") or "active") != "active":
+            continue
+        text = " — ".join(t for t in (s.get("title"), s.get("selftext")) if t)
+        out.append({"kind": "post", "text": text, **_meta(s)})
+    return [i for i in out if i["text"].strip() and i["text"] not in {"[deleted]", "[removed]"}]
+
+
+def _meta(item: dict) -> dict:
+    return {
+        "subreddit": item.get("subreddit") or "unknown",
+        "score": int(item.get("score") or 0),
+        "permalink": item.get("permalink"),
+        "created_utc": float(item.get("created_utc") or 0),
+    }
+
+
+def _excerpt(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= EXCERPT_CHARS else text[:EXCERPT_CHARS].rstrip() + "…"
+
+
+def _controversial(public: list[dict]) -> list[dict]:
+    """Lowest-scoring public items: where the account draws pushback."""
+    ranked = sorted(public, key=lambda i: (i["score"], -i["created_utc"]))[:CONTROVERSIAL_LIMIT]
+    return [{**{k: i[k] for k in ("kind", "subreddit", "score", "permalink", "created_utc")},
+             "text": _excerpt(i["text"])} for i in ranked]
+
+
+def _dormancy_gaps(timestamps: list[float]) -> list[dict]:
+    stamps = sorted(t for t in timestamps if t)
+    gaps = []
+    for a, b in zip(stamps, stamps[1:]):
+        days = (b - a) / 86400
+        if days > DORMANCY_DAYS:
+            gaps.append({"start_iso": _iso(a), "end_iso": _iso(b), "days": int(days)})
+    return sorted(gaps, key=lambda g: g["days"], reverse=True)
+
+
+def _subreddit_shifts(items: list[tuple[float, str]]) -> list[dict]:
+    """Split the timeline into equal-count windows and flag windows whose
+    primary subreddit was nearly absent from the window before."""
+    timeline = sorted((t, s) for t, s in items if t)
+    if len(timeline) < 2 * SHIFT_MIN_WINDOW:
+        return []
+    size = max(SHIFT_MIN_WINDOW, -(-len(timeline) // SHIFT_MAX_WINDOWS))
+    windows = [timeline[i:i + size] for i in range(0, len(timeline), size)]
+    if len(windows) > 1 and len(windows[-1]) < size // 2:
+        windows[-2].extend(windows.pop())
+
+    shifts = []
+    for prev, cur in zip(windows, windows[1:]):
+        prev_counts = Counter(s for _, s in prev)
+        cur_counts = Counter(s for _, s in cur)
+        old, _ = prev_counts.most_common(1)[0]
+        new, new_n = cur_counts.most_common(1)[0]
+        prior_share = prev_counts.get(new, 0) / len(prev)
+        if new != old and prior_share < SHIFT_PRIOR_SHARE:
+            shifts.append({
+                "from": old,
+                "to": new,
+                "at_iso": _iso(cur[0][0]),
+                "from_share": round(prev_counts[old] / len(prev), 2),
+                "to_share": round(new_n / len(cur), 2),
+            })
+    return shifts
+
+
+def _behavioral_anomalies(comments: list[dict], submissions: list[dict]) -> dict:
+    items = [(float(i.get("created_utc") or 0), i.get("subreddit") or "unknown") for i in (*comments, *submissions)]
+    gaps = _dormancy_gaps([t for t, _ in items])
+    return {
+        "dormancy_gaps": gaps[:10],
+        "dormancy_threshold_days": DORMANCY_DAYS,
+        "longest_gap_days": gaps[0]["days"] if gaps else 0,
+        "subreddit_shifts": _subreddit_shifts(items),
+    }
+
+
+def _own_words(text: str) -> str:
+    """Drop quoted lines (> ...) and URLs so style reflects the author's voice."""
+    kept = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
+    return _URL_RE.sub(" ", "\n".join(kept))
+
+
+def _stylometry(public: list[dict]) -> dict:
+    """Recurring phrases and tone markers from the author's own public text."""
+    grams: dict[int, Counter] = {2: Counter(), 3: Counter()}
+    sentences = questions = exclaims = words = caps = quoted = 0
+
+    for item in public:
+        if any(ln.lstrip().startswith(">") for ln in item["text"].splitlines()):
+            quoted += 1
+        text = _own_words(item["text"])
+        tokens = _TOKEN_RE.findall(text.lower())
+        words += len(tokens)
+        caps += sum(1 for w in re.findall(r"\b[A-Z]{3,}\b", text) if not w.isdigit())
+        ends = _SENTENCE_END_RE.findall(text)
+        sentences += max(1, len(ends)) if tokens else 0
+        questions += sum(1 for e in ends if "?" in e)
+        exclaims += sum(1 for e in ends if "!" in e)
+        for n, counter in grams.items():
+            # A phrase must end on a content word: keeps "i think" and
+            # "to be fair", drops filler like "of the". Counted once per item
+            # so a single repetitive comment can't dominate.
+            counter.update({
+                " ".join(tokens[i:i + n])
+                for i in range(len(tokens) - n + 1)
+                if tokens[i + n - 1] not in STOPWORDS
+            })
+
+    def top(counter: Counter, k: int) -> list[dict]:
+        return [{"phrase": g, "count": c} for g, c in counter.most_common() if c >= 2][:k]
+
+    n_items = len(public)
+    return {
+        "items_analyzed": n_items,
+        "top_bigrams": top(grams[2], 10),
+        "top_trigrams": top(grams[3], 10),
+        "question_ratio": round(questions / sentences, 3) if sentences else 0.0,
+        "exclamation_ratio": round(exclaims / sentences, 3) if sentences else 0.0,
+        "avg_words_per_item": round(words / n_items, 1) if n_items else 0.0,
+        "caps_words_per_100": round(100 * caps / words, 2) if words else 0.0,
+        "quote_reply_ratio": round(quoted / n_items, 3) if n_items else 0.0,
+    }
 
 
 def _removal_stats(comments: list[dict], submissions: list[dict]) -> dict:
@@ -148,6 +297,7 @@ def analyze(raw: dict) -> dict:
     if timestamps:
         span_days = max(1, int((max(timestamps) - min(timestamps)) / 86400))
 
+    public = _public_items(comments, submissions)
     items = len(comments) + len(submissions)
     cadence = round(items / span_days, 2) if span_days else 0
 
@@ -167,6 +317,9 @@ def analyze(raw: dict) -> dict:
         "pages": raw.get("pages"),
         "removal": _removal_stats(comments, submissions),
         "interactions": _interactions(raw, ranked_subs),
+        "controversial_samples": _controversial(public),
+        "behavioral_anomalies": _behavioral_anomalies(comments, submissions),
+        "stylometry": _stylometry(public),
         "arctic_down": bool(raw.get("arctic_down")),
         "is_mod": raw.get("is_mod", False),
         "is_gold": raw.get("is_gold", False),
@@ -208,28 +361,5 @@ def analyze(raw: dict) -> dict:
             }
             for s in sample_posts
         ],
-        "llm_excerpt": _excerpt_for_llm(raw, ranked_subs),
     }
 
-
-def _or_unknown(value) -> str:
-    return "unknown" if value is None else str(value)
-
-
-def _excerpt_for_llm(raw: dict, ranked_subs: list[dict]) -> str:
-    lines = [
-        f"Username: u/{raw.get('username')}",
-        f"Account created unix: {raw.get('created_utc') or 'unknown'}",
-        f"Comment karma: {_or_unknown(raw.get('comment_karma'))} Link karma: {_or_unknown(raw.get('link_karma'))}",
-        "Top subreddits: "
-        + ", ".join(f"{s['name']} ({s['items']})" for s in ranked_subs[:12]),
-        "Recent comments:",
-    ]
-    for c in (raw.get("comments") or [])[:40]:
-        body = (c.get("body") or "").replace("\n", " ")[:280]
-        lines.append(f"- r/{c.get('subreddit')} [{c.get('score')}]: {body}")
-    lines.append("Recent submissions:")
-    for s in (raw.get("submissions") or [])[:25]:
-        title = (s.get("title") or "")[:180]
-        lines.append(f"- r/{s.get('subreddit')} [{s.get('score')}]: {title}")
-    return "\n".join(lines)

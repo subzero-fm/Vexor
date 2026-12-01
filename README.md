@@ -7,8 +7,8 @@ It is a sketch of **how someone uses Reddit**, not a real-world identity report.
 ## How this is put together
 
 1. **Collect** — `app/archive.py` queries both archives in parallel, paging backward with `before=` (default 3 pages of 100 per stream, max 10, 0.25s between pages), merges them, and dedupes by item id. It also asks Arctic Shift who the user replies to and where they’re active. `app/account.py` maps everything into the analyzer’s input shape and tags each item `active`, `deleted_by_user`, or `removed_by_mod`.
-2. **Measure** — subreddit mix, score, posting hours (UTC), word frequencies, top samples, deleted/removed share, top reply partners, and overlap between all-time and sampled subreddits.
-3. **Narrate** — optional LLM dossier with anti-doxxing instructions. Without an API key you still get a stats sketch.
+2. **Measure** — subreddit mix, score, posting hours (UTC), word frequencies, top- and lowest-scoring public items, dormancy gaps (>60 days) and primary-subreddit shifts, recurring phrases and tone ratios, deleted/removed share, top reply partners, and overlap between all-time and sampled subreddits.
+3. **Narrate** — `app/summarizer.py` sends an aggregate JSON packet to the local `claude` CLI over stdin and gets back a public-persona breakdown in four parts: expertise, friction points, activity rhythms, voice. The packet holds only metrics and excerpts of still-public items. It never includes deleted/removed text, hour-of-day data, or other users’ names. The CLI runs with no tools, MCP servers, or settings files, and the prompt forbids guessing identity, location, or personal details.
 4. **Show** — FastAPI + a single-page dossier UI.
 
 ## Setup
@@ -23,7 +23,7 @@ cp .env.example .env
 
 No Reddit credentials are needed.
 
-Optional: set `OPENAI_API_KEY` (any OpenAI-compatible base URL works).
+Optional: install [Claude Code](https://claude.com/claude-code) so `claude` is on your PATH and you're signed in. The narrative summary then runs `claude -p --model sonnet` locally. Without it, or if it takes more than 30s, you get a deterministic stats sketch instead. Tune with `CLAUDE_MODEL`, `CLAUDE_TIMEOUT`, `CLAUDE_ENABLED` in `.env`.
 
 ```bash
 uvicorn app.main:app --reload --port 8000

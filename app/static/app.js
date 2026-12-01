@@ -17,6 +17,33 @@ function pill(status) {
   return `<span class="pill st-${s}">${STATUS_LABEL[s]}</span>`;
 }
 
+// Minimal Markdown for the model narrative. Escapes first, so only the tags
+// produced here can reach the DOM: the model's output is shaped by untrusted text.
+function renderMarkdown(md) {
+  const inline = (s) =>
+    escapeHtml(s)
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, "$1<em>$2</em>")
+      .replace(/(^|\W)_(?!\s)(.+?)_(?=\W|$)/g, "$1<em>$2</em>");
+  const out = [];
+  let list = null;
+  let para = [];
+  const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); para = []; };
+  const flushList = () => { if (list) out.push(`<ul>${list.join("")}</ul>`); list = null; };
+  for (const raw of String(md || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    const bullet = line.match(/^[-*•]\s+(.*)$/);
+    if (heading) { flushPara(); flushList(); out.push(`<h4>${inline(heading[1])}</h4>`); }
+    else if (bullet) { flushPara(); (list ||= []).push(`<li>${inline(bullet[1])}</li>`); }
+    else if (!line) { flushPara(); flushList(); }
+    else { flushList(); para.push(line); }
+  }
+  flushPara();
+  flushList();
+  return out.join("");
+}
+
 function rankedList(rows, render, emptyText) {
   if (!rows || !rows.length) return `<li class="empty">${emptyText}</li>`;
   return rows.map(render).join("");
@@ -87,9 +114,9 @@ function render(data) {
   document.getElementById("removal").innerHTML =
     badge("deleted_by_user", "Deleted by user") + badge("removed_by_mod", "Removed by mod");
 
-  document.getElementById("summary").textContent = data.summary || "";
+  document.getElementById("summary").innerHTML = renderMarkdown(data.summary);
   document.getElementById("summary-source").textContent =
-    data.summary_source === "llm" ? "model narrative" : "stats sketch";
+    data.summary_source === "claude" ? "claude narrative (local CLI)" : "stats sketch";
 
   const maxItems = Math.max(1, ...p.subreddits.map((s) => s.items));
   document.getElementById("subs").innerHTML = p.subreddits
@@ -136,10 +163,48 @@ function render(data) {
     .map(
       (s) => `<li>
         <div class="sub">r/${escapeHtml(s.sub || "")} · ${s.kind} · ${s.score}${pill(s.status)}</div>
-        <a href="${s.href}" target="_blank" rel="noreferrer">${escapeHtml(s.text || "")}</a>
+        <a href="${escapeHtml(s.href || "#")}" target="_blank" rel="noreferrer">${escapeHtml(s.text || "")}</a>
       </li>`
     )
     .join("");
+
+  document.getElementById("controversial").innerHTML = rankedList(
+    p.controversial_samples,
+    (i) => `<li>
+        <div class="sub">r/${escapeHtml(i.subreddit)} · ${i.kind} · <span class="${i.score < 0 ? "score-neg" : ""}">${i.score}</span></div>
+        <a href="${escapeHtml(i.permalink || "#")}" target="_blank" rel="noreferrer">${escapeHtml(i.text || "")}</a>
+      </li>`,
+    "No public items in the sample."
+  );
+
+  const an = p.behavioral_anomalies || {};
+  const gaps = an.dormancy_gaps || [];
+  const shifts = an.subreddit_shifts || [];
+  const day = (iso) => (iso || "").slice(0, 10);
+  document.getElementById("anomalies").innerHTML =
+    `<h4>Dormancy gaps &gt; ${an.dormancy_threshold_days ?? 60} days</h4><ul>` +
+    rankedList(gaps, (g) => `<li>${g.days} days quiet · ${day(g.start_iso)} → ${day(g.end_iso)}</li>`, "None in this sample.") +
+    `</ul><h4>Primary-community shifts</h4><ul>` +
+    rankedList(
+      shifts,
+      (s) => `<li>${day(s.at_iso)} · r/${escapeHtml(s.from)} (${Math.round(s.from_share * 100)}%) → ` +
+        `r/${escapeHtml(s.to)} (${Math.round(s.to_share * 100)}%)</li>`,
+      "No sudden shifts detected."
+    ) + "</ul>";
+
+  const st = p.stylometry || {};
+  const pctOf = (x) => `${Math.round((x || 0) * 100)}%`;
+  document.getElementById("tone").innerHTML = [
+    ["Words / item", st.avg_words_per_item ?? 0],
+    ["Questions", pctOf(st.question_ratio)],
+    ["Exclamations", pctOf(st.exclamation_ratio)],
+    ["Quote-replies", pctOf(st.quote_reply_ratio)],
+    ["CAPS / 100 words", st.caps_words_per_100 ?? 0],
+  ].map(([label, value]) => `<div class="stat"><b>${value}</b><span>${label}</span></div>`).join("");
+  const phrases = [...(st.top_trigrams || []), ...(st.top_bigrams || [])].slice(0, 16);
+  document.getElementById("phrases").innerHTML = phrases.length
+    ? phrases.map((ph) => `<li>${escapeHtml(ph.phrase)} ${ph.count}</li>`).join("")
+    : `<li>No recurring phrases yet.</li>`;
 
   const ix = p.interactions || {};
   document.getElementById("interactions").innerHTML = rankedList(
