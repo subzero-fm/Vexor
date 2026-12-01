@@ -7,6 +7,7 @@ are replaced with an httpx.MockTransport, so no network access is needed.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import json
 import os
 import stat
@@ -734,13 +735,14 @@ def test_opinion_samples_in_packet():
 
 # ─── updated prompt ──────────────────────────────────────────────────────────
 
-def test_prompt_has_five_sections_in_order():
+def test_prompt_has_six_sections_in_order():
     assert summarizer.SECTIONS == (
         "Recurring Arguments & Positions",
         "Intellectual Strengths & Domain Mastery",
         "Friction Points",
         "Rhetoric & Argumentation Style",
         "Community Evolution & Activity Patterns",
+        "Argument Quality & Evidence",
     )
     args = summarizer.claude_args("claude")
     prompt = args[args.index("--system-prompt") + 1]
@@ -755,7 +757,61 @@ def test_prompt_keeps_privacy_and_profiling_limits():
     assert "Do NOT assign political, ideological, partisan, or religious labels" in prompt
     assert "Do NOT profile personality, psychology, or cognition" in prompt
     assert "Do NOT state or guess a real name" in prompt
+    assert "Do NOT write tactics for provoking, baiting, pressuring" in prompt
     assert args[args.index("--tools") + 1] == ""
+    for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"):
+        assert flag in args
+
+
+def test_section_six_lead_ins_and_scannable_format():
+    prompt = summarizer.SYSTEM_PROMPT
+    assert "exactly these six \"## \" headings" in prompt
+    six = prompt[prompt.index("6. A critical-thinking"):]
+    leads = [six.index(f"- **{lead}:**") for lead in summarizer.QUALITY_LEADS]
+    assert leads == sorted(leads) and len(leads) == 4
+    assert "judging\n   the logic rather than the person" in prompt
+    assert "Describe; don't prescribe." in prompt
+    fmt = prompt[prompt.index("FORMAT (every section):"):]
+    for rule in ("Bullets only", "5–6 bullets per section", "exactly its 4 lead-ins",
+                 "3–4 rich, analytical sentences", "3–5 word synthesis", "Cross-thread synthesis",
+                 "2–3 brief verbatim quotes", "DIFFERENT threads or venues", "Thin sample"):
+        assert rule in fmt
+    assert "never a single comment" in prompt and "archive_digests (when present)" in prompt
+    for gone in ("4–7 sentences", "max ~35 words", "(2–4 words)"):  # superseded guidance
+        assert gone not in prompt
+    # Pattern lead-ins must not reopen ideology labels.
+    assert "the no-labels rule above still applies" in prompt
+    assert "Do NOT assign political, ideological, partisan, or religious labels" in prompt
+
+
+NARRATIVE = """## Recurring Arguments & Positions
+- **Official APIs first:** Argues for sanctioned access. Asks "Have you tried the official API instead of scraping?"
+- **Plain <script>alert(1)</script>:** Escaped "x" here.
+
+## Argument Quality & Evidence
+- **Where Evidence Holds Up:** Cites rate limits as the mechanism, "Rate limits exist for a reason".
+- **Epistemic Standard:** Concedes to measured data.
+
+_This reflects a limited public sample._"""
+
+
+@pytest.mark.skipif(not __import__("shutil").which("node"), reason="node not installed")
+def test_renderer_cards_leads_quotes_and_escaping(tmp_path):
+    import subprocess
+    script = tmp_path / "render.js"
+    src = Path("app/static/app.js").read_text()
+    grab = lambda name: src[src.index(f"function {name}"):src.index("\n}\n", src.index(f"function {name}")) + 2]
+    script.write_text(grab("escapeHtml") + grab("renderMarkdown")
+                      + "process.stdout.write(renderMarkdown(require('fs').readFileSync(0, 'utf8')));")
+    html = subprocess.run(["node", str(script)], input=NARRATIVE, capture_output=True, text=True, check=True).stdout
+
+    assert html.count('<section class="ncard">') == 2 and html.count("</section>") == 2
+    assert "<h4>Recurring Arguments &amp; Positions</h4>" in html
+    assert '<span class="lead">Official APIs first:</span>' in html
+    assert '<span class="lead">Where Evidence Holds Up:</span>' in html
+    assert '<q class="quote">Have you tried the official API instead of scraping?</q>' in html
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    assert html.endswith('<p class="nfoot">This reflects a limited public sample.</p>')
 
 
 # ─── deferred summary ────────────────────────────────────────────────────────

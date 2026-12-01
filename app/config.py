@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     claude_enabled: bool = True
     claude_bin: str = "claude"
     claude_model: str = "sonnet"
-    claude_timeout: float = 30.0
+    claude_timeout: float = 90.0  # rich 6-section synthesis measured ~35s on Sonnet
 
     # Two-pass digest for large accounts: Haiku condenses chronological chunks
     # of the whole public archive (concurrently), then Sonnet writes the report.

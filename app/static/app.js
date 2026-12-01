@@ -20,28 +20,38 @@ function pill(status) {
 
 // Minimal Markdown for the model narrative. Escapes first, so only the tags
 // produced here can reach the DOM: the model's output is shaped by untrusted text.
+// Each heading opens a sub-card; bullets with a bold lead-in get a styled label;
+// "quoted phrases" are highlighted; an italic-only line becomes a footnote.
 function renderMarkdown(md) {
   const inline = (s) =>
     escapeHtml(s)
+      .replace(/^\*\*(.+?)\*\*:?\s*/, '<span class="lead">$1</span> ')
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, "$1<em>$2</em>")
-      .replace(/(^|\W)_(?!\s)(.+?)_(?=\W|$)/g, "$1<em>$2</em>");
+      .replace(/(^|\W)_(?!\s)(.+?)_(?=\W|$)/g, "$1<em>$2</em>")
+      .replace(/(?:&quot;|“)([^<]{2,160}?)(?:&quot;|”)/g, '<q class="quote">$1</q>');
   const out = [];
   let list = null;
   let para = [];
+  let card = false;
   const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); para = []; };
   const flushList = () => { if (list) out.push(`<ul>${list.join("")}</ul>`); list = null; };
+  const closeCard = () => { flushPara(); flushList(); if (card) out.push("</section>"); card = false; };
   for (const raw of String(md || "").split(/\r?\n/)) {
     const line = raw.trim();
     const heading = line.match(/^#{1,6}\s+(.*)$/);
     const bullet = line.match(/^[-*•]\s+(.*)$/);
-    if (heading) { flushPara(); flushList(); out.push(`<h4>${inline(heading[1])}</h4>`); }
-    else if (bullet) { flushPara(); (list ||= []).push(`<li>${inline(bullet[1])}</li>`); }
+    const footnote = line.match(/^([*_])(?![*_\s])(.+?)\1$/);
+    if (heading) {
+      closeCard();
+      out.push(`<section class="ncard"><h4>${inline(heading[1]).replace(/<\/?span[^>]*>/g, "")}</h4>`);
+      card = true;
+    } else if (bullet) { flushPara(); (list ||= []).push(`<li>${inline(bullet[1])}</li>`); }
+    else if (footnote && !bullet) { closeCard(); out.push(`<p class="nfoot">${escapeHtml(footnote[2])}</p>`); }
     else if (!line) { flushPara(); flushList(); }
     else { flushList(); para.push(line); }
   }
-  flushPara();
-  flushList();
+  closeCard();
   return out.join("");
 }
 

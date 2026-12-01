@@ -122,15 +122,51 @@ button.ghost {
   .source.pending, .source.pending::before { animation: none; }
 }
 
-.narrative h4 {
-  font-size: 15px;
+.narrative { display: grid; gap: 12px; font-size: 16px; }
+.narrative > p { margin: 0; }
+.ncard {
+  background: #f7f1e4;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent);
+  padding: 14px 18px 12px;
+}
+.ncard h4 {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 500;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin: 20px 0 6px;
+  letter-spacing: 0.06em;
+  margin: 0 0 10px;
   color: var(--accent);
 }
-.narrative p { margin: 0 0 10px; }
-.narrative ul { margin: 0 0 10px; padding-left: 20px; }
+.ncard p { margin: 0 0 8px; }
+.ncard ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+.ncard li {
+  position: relative;
+  padding-left: 16px;
+  line-height: 1.4;
+}
+.ncard li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.6em;
+  width: 6px;
+  height: 6px;
+  background: var(--accent);
+}
+.ncard .lead {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  background: var(--chip);
+  padding: 1px 6px;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.narrative q.quote { quotes: "“" "”"; font-style: italic; color: #5a3a12; }
+.nfoot { margin: 2px 0 0; font-size: 13px; font-style: italic; color: var(--muted); }
 
 .voice { margin-top: 28px; }
 

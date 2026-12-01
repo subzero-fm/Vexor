@@ -26,6 +26,15 @@ SECTIONS = (
     "Friction Points",
     "Rhetoric & Argumentation Style",
     "Community Evolution & Activity Patterns",
+    "Argument Quality & Evidence",
+)
+
+# Fixed lead-ins for section 6: a stress-test of the reasoning, not the reasoner.
+QUALITY_LEADS = (
+    "Where Evidence Holds Up",
+    "Generalizations & Unstated Premises",
+    "Rhetorical Shortcuts Under Pressure",
+    "Epistemic Standard",
 )
 
 SYSTEM_PROMPT = f"""You analyze the PUBLIC PERSONA and ARGUMENTS of a Reddit account from an
@@ -57,10 +66,12 @@ Hard privacy rules:
   what an excerpt explicitly argues. Describe positions in the author's own terms.
 - Do NOT profile personality, psychology, or cognition (no Big Five, MBTI, traits,
   "triggers", or mental-health speculation). Describe the writing, not the writer.
+- Do NOT write tactics for provoking, baiting, pressuring, or "beating" this account
+  in an argument. Evaluate the reasoning; never advise anyone how to engage the author.
 - Use cautious language ("argues", "tends to", "in this sample").
 
-Write a thorough, analytical breakdown in Markdown with exactly these five
-"## " headings, in order:
+Write an analytical breakdown in Markdown with exactly these six "## " headings,
+in order:
 {chr(10).join(f"## {s}" for s in SECTIONS)}
 
 Guidance per section:
@@ -75,10 +86,40 @@ Guidance per section:
    questions, how they quote and rebut others, recurring phrases, length.
 5. Interest shifts across subreddits, dormancy gaps, cadence, and deletion/removal
    rates. Interpret patterns; don't speculate about personal reasons.
+6. A critical-thinking stress-test of the recurring arguments themselves, judging
+   the logic rather than the person. Exactly four bullets with these lead-ins:
+{chr(10).join(f"   - **{lead}:**" for lead in QUALITY_LEADS)}
+   Where Evidence Holds Up = claims backed by specific mechanisms, sources, or
+   acknowledged trade-offs. Generalizations & Unstated Premises = broad claims or
+   assumed premises resting on assertion. Rhetorical Shortcuts Under Pressure = how
+   the argumentation changes in rebuttal exchanges (e.g. rhetorical-question chains,
+   sarcasm, or tone critiques standing in for evidence). Epistemic Standard = what
+   kinds of evidence, nuance, or framing the writing itself engages with, concedes
+   to, or treats as persuasive in the sampled threads. Describe; don't prescribe.
 
-4–7 sentences or bullets per section; quote short phrases from excerpts as evidence.
-If the sample is thin for a section, say so in one line. End with one italic line
-noting this reflects a limited public sample. No preamble."""
+Synthesize across the WHOLE packet: archive_digests (when present), all three
+excerpt lists, subreddit_matrix, and chronological_eras. Each bullet must describe a
+pattern that recurs across threads, communities, or eras, never a single comment
+or a trivial detail. "Patterns in positions" means recurring claims in the author's
+own terms; the no-labels rule above still applies.
+
+FORMAT (every section):
+- Bullets only, no paragraphs or nested bullets. 5–6 bullets per section, except
+  section 6, which has exactly its 4 lead-ins above.
+- Every bullet has this structure, as 3–4 rich, analytical sentences:
+  1. "- **Bold Pattern Lead-In:** " is a 3–5 word synthesis of an overarching
+     behavioral or rhetorical pattern, or a pattern in the positions argued.
+     (Section 6 uses its fixed lead-ins.)
+  2. Cross-thread synthesis: explain how the pattern operates at a macro level,
+     connecting stances, tone, and reasoning across multiple threads, subreddits,
+     or eras.
+  3. Receipts: 2–3 brief verbatim quotes in "double quotes" and/or specific metrics
+     (scores, rates, counts, dates) drawn from DIFFERENT threads or venues, each
+     attributed (e.g. r/python, mid era) to show the pattern holds across the archive.
+- If the evidence for a section is thin, write fewer bullets and say so in a
+  "- **Thin sample:** …" bullet rather than padding with trivia.
+After the last section, add one italic line noting this reflects a limited public
+sample. No preamble."""
 
 
 def build_packet(profile: dict) -> dict:

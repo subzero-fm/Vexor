@@ -23,7 +23,7 @@ cp .env.example .env
 
 No Reddit credentials are needed.
 
-Optional: install [Claude Code](https://claude.com/claude-code) so `claude` is on your PATH and you're signed in. The narrative summary then runs `claude -p --model sonnet` locally. Without it, or if it takes more than 30s, you get a deterministic stats sketch instead. Tune with `CLAUDE_MODEL`, `CLAUDE_TIMEOUT`, `CLAUDE_ENABLED` in `.env`.
+Optional: install [Claude Code](https://claude.com/claude-code) so `claude` is on your PATH and you're signed in. The narrative summary then runs `claude -p --model sonnet` locally. Without it, or if it takes more than `CLAUDE_TIMEOUT` (default 90s), you get a deterministic stats sketch instead. Tune with `CLAUDE_MODEL`, `CLAUDE_TIMEOUT`, `CLAUDE_ENABLED` in `.env`.
 
 ```bash
 uvicorn app.main:app --reload --port 8000
