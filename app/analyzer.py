@@ -40,6 +40,41 @@ def _domain(url: str) -> str | None:
     return host
 
 
+TOP_INTERACTIONS = 15
+
+
+def _removal_stats(comments: list[dict], submissions: list[dict]) -> dict:
+    """Counts and share of user-deleted vs moderator-removed items."""
+    total = len(comments) + len(submissions)
+    out: dict = {"total_items": total}
+    for status in ("deleted_by_user", "removed_by_mod"):
+        nc = sum(1 for c in comments if c.get("removal_status") == status)
+        ns = sum(1 for s in submissions if s.get("removal_status") == status)
+        out[status] = {
+            "comments": nc,
+            "submissions": ns,
+            "total": nc + ns,
+            "pct": round(100 * (nc + ns) / total, 1) if total else 0.0,
+        }
+    return out
+
+
+def _interactions(raw: dict, sampled_subs: list[dict]) -> dict:
+    """Top reply partners, and all-time subreddits marked by sample overlap."""
+    data = raw.get("interactions") or {}
+    in_sample = {s["name"].lower() for s in sampled_subs}
+    subs = [
+        {**row, "in_sample": row["name"].lower() in in_sample}
+        for row in (data.get("subreddits") or [])
+    ]
+    return {
+        "users": (data.get("users") or [])[:TOP_INTERACTIONS],
+        "subreddits": subs[:TOP_INTERACTIONS],
+        "subreddits_total": len(subs),
+        "overlap_count": sum(1 for row in subs if row["in_sample"]),
+    }
+
+
 def analyze(raw: dict) -> dict:
     comments = raw.get("comments") or []
     submissions = raw.get("submissions") or []
@@ -129,6 +164,9 @@ def analyze(raw: dict) -> dict:
         "total_karma": raw.get("total_karma"),
         "sampled_score": sum(comment_scores) + sum(submission_scores),
         "sources": raw.get("sources") or [],
+        "pages": raw.get("pages"),
+        "removal": _removal_stats(comments, submissions),
+        "interactions": _interactions(raw, ranked_subs),
         "arctic_down": bool(raw.get("arctic_down")),
         "is_mod": raw.get("is_mod", False),
         "is_gold": raw.get("is_gold", False),
@@ -154,6 +192,7 @@ def analyze(raw: dict) -> dict:
                 "score": c.get("score"),
                 "permalink": c.get("permalink"),
                 "created_utc": c.get("created_utc"),
+                "removal_status": c.get("removal_status") or "active",
             }
             for c in sample_comments
             if (c.get("body") or "") not in {"[deleted]", "[removed]"}
@@ -165,6 +204,7 @@ def analyze(raw: dict) -> dict:
                 "score": s.get("score"),
                 "permalink": s.get("permalink"),
                 "created_utc": s.get("created_utc"),
+                "removal_status": s.get("removal_status") or "active",
             }
             for s in sample_posts
         ],

@@ -4,6 +4,23 @@ const statusEl = document.getElementById("status");
 const errorEl = document.getElementById("error");
 const reportEl = document.getElementById("report");
 const runBtn = document.getElementById("run");
+const pagesSelect = document.getElementById("pages");
+
+const STATUS_LABEL = {
+  active: "active",
+  deleted_by_user: "deleted by user",
+  removed_by_mod: "removed by mod",
+};
+
+function pill(status) {
+  const s = STATUS_LABEL[status] ? status : "active";
+  return `<span class="pill st-${s}">${STATUS_LABEL[s]}</span>`;
+}
+
+function rankedList(rows, render, emptyText) {
+  if (!rows || !rows.length) return `<li class="empty">${emptyText}</li>`;
+  return rows.map(render).join("");
+}
 
 const fmt = new Intl.NumberFormat();
 
@@ -15,6 +32,7 @@ function showError(message) {
 function setBusy(busy, label) {
   runBtn.disabled = busy;
   document.getElementById("demo").disabled = busy;
+  pagesSelect.disabled = busy;
   statusEl.textContent = label;
 }
 
@@ -60,6 +78,15 @@ function render(data) {
     .map(([label, value]) => `<div class="stat"><b>${value}</b><span>${label}</span></div>`)
     .join("");
 
+  const removal = p.removal || {};
+  const badge = (key, label) => {
+    const r = removal[key] || { total: 0, pct: 0, comments: 0, submissions: 0 };
+    return `<span class="badge st-${key}" title="${r.submissions} posts, ${r.comments} comments">` +
+      `${label}: ${fmt.format(r.total)} (${r.pct}%)</span>`;
+  };
+  document.getElementById("removal").innerHTML =
+    badge("deleted_by_user", "Deleted by user") + badge("removed_by_mod", "Removed by mod");
+
   document.getElementById("summary").textContent = data.summary || "";
   document.getElementById("summary-source").textContent =
     data.summary_source === "llm" ? "model narrative" : "stats sketch";
@@ -94,6 +121,7 @@ function render(data) {
       text: s.title,
       href: s.permalink,
       score: s.score,
+      status: s.removal_status,
     })),
     ...(p.top_comments || []).slice(0, 3).map((c) => ({
       kind: "comment",
@@ -101,16 +129,33 @@ function render(data) {
       text: c.body,
       href: c.permalink,
       score: c.score,
+      status: c.removal_status,
     })),
   ];
   document.getElementById("samples").innerHTML = samples
     .map(
       (s) => `<li>
-        <div class="sub">r/${s.sub} · ${s.kind} · ${s.score}</div>
+        <div class="sub">r/${escapeHtml(s.sub || "")} · ${s.kind} · ${s.score}${pill(s.status)}</div>
         <a href="${s.href}" target="_blank" rel="noreferrer">${escapeHtml(s.text || "")}</a>
       </li>`
     )
     .join("");
+
+  const ix = p.interactions || {};
+  document.getElementById("interactions").innerHTML = rankedList(
+    ix.users,
+    (u) => `<li><span>u/${escapeHtml(u.name)}</span><span>${fmt.format(u.count)}</span></li>`,
+    data.demo ? "Not available for the demo." : "No interaction data (Arctic Shift unavailable or none recorded)."
+  );
+  document.getElementById("overlap-meta").textContent = ix.subreddits_total
+    ? `${ix.overlap_count} of top ${ix.subreddits_total} all-time subreddits appear in this sample`
+    : "";
+  document.getElementById("overlap").innerHTML = rankedList(
+    ix.subreddits,
+    (s) => `<li><span>${s.in_sample ? '<b class="mark">●</b> ' : ""}r/${escapeHtml(s.name)}</span>` +
+      `<span>${fmt.format(s.count)}</span></li>`,
+    data.demo ? "Not available for the demo." : "No subreddit data (Arctic Shift unavailable or none recorded)."
+  );
 }
 
 function escapeHtml(str) {
@@ -128,7 +173,7 @@ async function analyze(username) {
     const res = await fetch("/api/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username }),
+      body: JSON.stringify({ username, pages: Number(pagesSelect.value) || 3 }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Lookup failed");
@@ -146,7 +191,7 @@ async function loadHealth() {
     const res = await fetch("/api/health");
     const data = await res.json();
     statusEl.textContent =
-      "Reads archived history from Arctic Shift + PullPush (newest 100 posts and 100 comments). No credentials needed.";
+      "Reads archived history from Arctic Shift + PullPush. Depth = items per archive stream. No credentials needed.";
   } catch {
     statusEl.textContent = "Could not reach the API.";
   }

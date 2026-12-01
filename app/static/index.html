@@ -22,6 +22,15 @@
         <span>username</span>
         <input id="username" name="username" autocomplete="off" spellcheck="false" placeholder="spez" />
       </label>
+      <label class="field depth">
+        <span>depth</span>
+        <select id="pages" title="Pages of 100 items per archive, walked back in time">
+          <option value="1">100</option>
+          <option value="3" selected>300</option>
+          <option value="5">500</option>
+          <option value="10">1000</option>
+        </select>
+      </label>
       <button type="submit" id="run">Analyze</button>
       <button type="button" id="demo" class="ghost">Load demo</button>
     </form>
@@ -39,6 +48,7 @@
       </div>
 
       <div class="stats" id="stats"></div>
+      <div class="badges" id="removal"></div>
 
       <article class="dossier">
         <h3>Summary</h3>
@@ -68,10 +78,24 @@
           <ul id="samples" class="samples"></ul>
         </section>
       </div>
+
+      <div class="grid">
+        <section>
+          <h3>Top User Interactions</h3>
+          <ol id="interactions" class="ranked"></ol>
+          <p class="hint">Accounts this user replies to most, per Arctic Shift.</p>
+        </section>
+        <section>
+          <h3>Subreddit Overlap</h3>
+          <p class="meta" id="overlap-meta"></p>
+          <ol id="overlap" class="ranked"></ol>
+          <p class="hint">All-time activity per Arctic Shift. ● = also in this sample.</p>
+        </section>
+      </div>
     </section>
 
     <footer>
-      Public Reddit data via the official API. Do not use this to harass, dox, or stalk anyone.
+      Archived public Reddit data via Arctic Shift + PullPush. Do not use this to harass, dox, or stalk anyone.
     </footer>
   </div>
   <script src="/static/app.js"></script>

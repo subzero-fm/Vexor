@@ -6,8 +6,8 @@ It is a sketch of **how someone uses Reddit**, not a real-world identity report.
 
 ## How this is put together
 
-1. **Collect** — `app/archive.py` queries both archives in parallel (newest 100 posts + 100 comments each), merges them, and dedupes by item id. `app/account.py` maps that into the analyzer’s input shape.
-2. **Measure** — subreddit mix, karma, posting hours (UTC), word frequencies, top samples.
+1. **Collect** — `app/archive.py` queries both archives in parallel, paging backward with `before=` (default 3 pages of 100 per stream, max 10, 0.25s between pages), merges them, and dedupes by item id. It also asks Arctic Shift who the user replies to and where they’re active. `app/account.py` maps everything into the analyzer’s input shape and tags each item `active`, `deleted_by_user`, or `removed_by_mod`.
+2. **Measure** — subreddit mix, score, posting hours (UTC), word frequencies, top samples, deleted/removed share, top reply partners, and overlap between all-time and sampled subreddits.
 3. **Narrate** — optional LLM dossier with anti-doxxing instructions. Without an API key you still get a stats sketch.
 4. **Show** — FastAPI + a single-page dossier UI.
 
@@ -42,7 +42,9 @@ The suite runs the full app in-process against mocked archive responses; no netw
 
 ## Limits
 
-- At most the newest 100 posts and 100 comments per archive. This is a sample, not a full history.
+- At most `pages × 100` posts and comments per archive (`pages` in the request body or `?pages=`, 1–10, default 3). This is a sample, not a full history.
+- Arctic Shift’s interaction endpoints often refuse very large accounts (HTTP 422 “Timeout”). Those sections then show as empty; the rest of the dossier is unaffected.
+- `removed_by_mod` covers every removal not made by the author (moderators, AutoModerator, Reddit admins, takedowns).
 - Archives have no account-level data: creation date, official karma, avatar, and mod/verified flags show as unknown. The “Score (sample)” stat is the summed score of sampled items, as captured when archived.
 - If neither archive responds the lookup fails with 503. If only one responds, the dossier notes which source it came from.
 - Archives can hold content the author later edited or deleted.
