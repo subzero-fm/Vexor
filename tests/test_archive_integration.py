@@ -580,7 +580,7 @@ def test_claude_success_pipes_packet_over_stdin_only(claude_on, tmp_path):
 
     packet = json.loads(rec["stdin"])
     assert set(packet) == {"account", "top_subreddits", "top_scoring", "lowest_scoring",
-                           "anomalies", "removal_rates", "stylometry"}
+                           "opinion_samples", "anomalies", "removal_rates", "stylometry"}
     assert INJECTION in rec["stdin"]                             # delivered as data
     assert packet["lowest_scoring"][0]["score"] == -9
 
@@ -651,3 +651,142 @@ def test_packet_does_not_mislabel_account_creation_as_activity():
     profile = {"created_iso": "2019-02-01T00:00:00+00:00", "earliest_item_iso": None}
     acct = summarizer.build_packet(profile)["account"]
     assert acct["earliest_archived_item"] is None and acct["account_created"] == "2019-02-01"
+
+
+# ─── opinion samples ─────────────────────────────────────────────────────────
+
+LONG_ARG = ("I genuinely believe the problem with most tutorials is that they skip error handling, "
+            "and people don't realize how much that costs later. Type hints are underrated, and "
+            "honestly the whole 'move fast' ideology is overrated when you maintain code for years.")
+
+
+def _filler():
+    """Plain items that occupy the top-8 and lowest-10 slots, leaving the
+    items under test free for opinion selection (which excludes those slots)."""
+    return ([_c(500 + i, 5000 + i, body="thanks") for i in range(8)]
+            + [_c(600 + i, -100 - i, body="lol") for i in range(10)])
+
+
+def test_opinion_samples_ranked_by_argument_density_not_score():
+    comments = _filler() + [
+        _c(1, 900, body="Nice post!"),                                  # high score, no markers
+        _c(2, 1, body=LONG_ARG),                                        # long + many markers
+        _c(3, 2, body="You should try it."),                            # short, one marker
+        _c(4, 3, body=("x " * 120) + " I disagree."),                   # long, one marker
+        _c(5, 4, body="> tabs are better\nNo, they are not and here is why."),  # rebuttal only
+        _c(6, 5, body="Just sharing a link to the docs."),              # nothing argumentative
+    ]
+    p = analyzer.analyze({"comments": comments})
+    ops = p["opinion_samples"]
+    texts = [o["text"][:20] for o in ops]
+    assert "Nice post!" not in texts and not any(t.startswith("Just sharing") for t in texts)
+    assert ops[0]["markers"] == ["believe", "problem with", "people don't realize", "overrated", "underrated", "ideology"]
+    # Long-form beats short, then more markers, then length.
+    assert [o["text"][:5] for o in ops[:2]] == [LONG_ARG[:5], "x x x"]
+    rebut = next(o for o in ops if o["quoted_rebuttal"])
+    assert rebut["markers"] == []
+
+
+def test_opinion_samples_dedupe_against_top_and_controversial():
+    hi = [_c(i, 1000 + i, body=LONG_ARG + f" #{i}") for i in range(8)]          # top-scoring 8
+    lo = [_c(100 + i, -50 + i, body=LONG_ARG + f" #lo{i}") for i in range(10)]  # lowest 10
+    mid = [_c(200 + i, 5, body=LONG_ARG + f" #mid{i}") for i in range(5)]
+    p = analyzer.analyze({"comments": hi + lo + mid})
+    ops = p["opinion_samples"]
+    assert sorted(o["permalink"] for o in ops) == sorted(c["permalink"] for c in mid)
+    shown = {c["permalink"] for c in p["top_comments"]} | {c["permalink"] for c in p["controversial_samples"]}
+    assert not shown & {o["permalink"] for o in ops}
+
+
+def test_opinion_samples_cap_excerpt_and_public_only():
+    comments = [_c(i, 5, body=LONG_ARG * 3) for i in range(40)]
+    comments.append(_c(999, 5, body=LONG_ARG + " removed", status="removed_by_mod"))
+    p = analyzer.analyze({"comments": comments})
+    ops = p["opinion_samples"]
+    assert len(ops) == analyzer.OPINION_LIMIT
+    assert all(len(o["text"]) <= analyzer.OPINION_EXCERPT_CHARS + 1 for o in ops)
+    assert all(o["text"].endswith("…") for o in ops)
+    assert not any(o["permalink"].endswith("/c999") for o in ops)
+
+
+def test_small_sample_opinions_already_shown_elsewhere():
+    # With few items, every one is already a top- or lowest-scoring sample, so
+    # dedup leaves no separate opinion samples; the model still sees them once.
+    p = analyzer.analyze({"comments": [_c(1, 5, body=LONG_ARG)]})
+    assert p["opinion_samples"] == []
+    assert p["controversial_samples"][0]["text"].startswith("I genuinely believe")
+
+
+def test_opinion_marker_word_boundaries():
+    near_misses = _c(1, 5, body="The shoulder bolt and believers club sociology.")
+    control = _c(2, 5, body="We should fix it.")
+    p = analyzer.analyze({"comments": _filler() + [near_misses, control]})
+    assert [o["text"] for o in p["opinion_samples"]] == ["We should fix it."]
+
+
+def test_opinion_samples_in_packet():
+    p = analyzer.analyze({"comments": _filler() + [_c(1, 5, body=LONG_ARG)]})
+    packet = summarizer.build_packet(p)
+    assert packet["opinion_samples"][0]["markers"][0] == "believe"
+    assert set(packet["opinion_samples"][0]) == {"kind", "subreddit", "score", "markers", "quoted_rebuttal", "text"}
+
+
+# ─── updated prompt ──────────────────────────────────────────────────────────
+
+def test_prompt_has_five_sections_in_order():
+    assert summarizer.SECTIONS == (
+        "Recurring Arguments & Positions",
+        "Intellectual Strengths & Domain Mastery",
+        "Friction Points",
+        "Rhetoric & Argumentation Style",
+        "Community Evolution & Activity Patterns",
+    )
+    args = summarizer.claude_args("claude")
+    prompt = args[args.index("--system-prompt") + 1]
+    positions = [prompt.index(f"## {s}") for s in summarizer.SECTIONS]
+    assert positions == sorted(positions)
+    assert "opinion_samples" in prompt
+
+
+def test_prompt_keeps_privacy_and_profiling_limits():
+    args = summarizer.claude_args("claude")
+    prompt = args[args.index("--system-prompt") + 1]
+    assert "Do NOT assign political, ideological, partisan, or religious labels" in prompt
+    assert "Do NOT profile personality, psychology, or cognition" in prompt
+    assert "Do NOT state or guess a real name" in prompt
+    assert args[args.index("--tools") + 1] == ""
+
+
+# ─── deferred summary ────────────────────────────────────────────────────────
+
+def test_deferred_summary_flow(client, claude_on):
+    claude_on()
+    data = client.post("/api/analyze?defer_summary=true", json={"username": "test_user"}).json()
+    assert data["summary_pending"] is True and data["summary_source"] == "heuristic"
+    assert "statistical sketch" in data["summary"]
+
+    later = client.get(f"/api/summary/{data['summary_id']}").json()
+    assert later["summary_source"] == "claude" and later["summary"].startswith("## Core Expertise")
+    assert client.get(f"/api/summary/{data['summary_id']}").status_code == 404  # one-shot
+
+
+def test_deferred_summary_unknown_or_expired_id(client, claude_on, monkeypatch):
+    claude_on()
+    assert client.get("/api/summary/not-a-real-id").status_code == 404
+    import app.main as main
+    monkeypatch.setattr(main, "PENDING_TTL", -1)
+    sid = client.post("/api/analyze?defer_summary=true", json={"username": "test_user"}).json()["summary_id"]
+    assert client.get(f"/api/summary/{sid}").status_code == 404
+
+
+def test_defer_without_claude_returns_final_sketch(client):
+    data = client.post("/api/analyze?defer_summary=true", json={"username": "test_user"}).json()
+    assert data["summary_pending"] is False and "summary_id" not in data
+
+
+def test_pending_store_is_bounded(client, claude_on):
+    claude_on()
+    import app.main as main
+    for _ in range(main.PENDING_MAX + 5):
+        client.get("/api/demo?defer_summary=true")
+    assert len(main._pending) == main.PENDING_MAX

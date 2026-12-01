@@ -47,6 +47,29 @@ SHIFT_MIN_WINDOW = 10        # items per window when looking for subreddit shift
 SHIFT_MAX_WINDOWS = 8
 SHIFT_PRIOR_SHARE = 0.15     # new primary sub had < 15% of the previous window
 EXCERPT_CHARS = 300
+OPINION_LIMIT = 15
+OPINION_MIN_CHARS = 200
+OPINION_EXCERPT_CHARS = 600
+
+# Normative / argumentative markers. Selection is by how much an item argues,
+# not by score, so the summary sees positions the author actually defends.
+OPINION_MARKERS = {
+    "should": r"\bshould(?:n'?t)?\b",
+    "believe": r"\bbelieve\b",
+    "unpopular opinion": r"\bunpopular opinion\b",
+    "disagree": r"\bdisagree\b",
+    "problem with": r"\bproblem with\b",
+    "truth is": r"\btruth is\b",
+    "people don't realize": r"\bpeople (?:don'?t|do not) realize\b",
+    "overrated": r"\boverrated\b",
+    "underrated": r"\bunderrated\b",
+    "morally": r"\bmorally\b",
+    "politically": r"\bpolitically\b",
+    "philosophy": r"\bphilosoph(?:y|ical)\b",
+    "society": r"\bsociety\b",
+    "ideology": r"\bideolog(?:y|ies|ical)\b",
+}
+_OPINION_RES = {name: re.compile(rx, re.IGNORECASE) for name, rx in OPINION_MARKERS.items()}
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
@@ -92,6 +115,46 @@ def _controversial(public: list[dict]) -> list[dict]:
     ranked = sorted(public, key=lambda i: (i["score"], -i["created_utc"]))[:CONTROVERSIAL_LIMIT]
     return [{**{k: i[k] for k in ("kind", "subreddit", "score", "permalink", "created_utc")},
              "text": _excerpt(i["text"])} for i in ranked]
+
+
+def _sample_key(item: dict) -> str:
+    return item.get("permalink") or f"{item.get('subreddit')}|{(item.get('text') or item.get('body') or '')[:80]}"
+
+
+def _opinion_samples(public: list[dict], exclude: set[str]) -> list[dict]:
+    """Argument-dense public items, ranked by long-form first, then distinct
+    value markers (+1 for quoting someone to rebut), then length. Items already
+    shown as top- or lowest-scoring are skipped for a broader cross-section."""
+    ranked = []
+    for item in public:
+        if _sample_key(item) in exclude:
+            continue
+        text = item["text"]
+        markers = [name for name, rx in _OPINION_RES.items() if rx.search(text)]
+        rebuttal = any(ln.lstrip().startswith(">") for ln in text.splitlines())
+        signal = len(markers) + (1 if rebuttal else 0)
+        if not signal:
+            continue
+        long_form = len(text) > OPINION_MIN_CHARS
+        ranked.append(((long_form, signal, len(text)), item, markers, rebuttal))
+    ranked.sort(key=lambda r: r[0], reverse=True)
+
+    out = []
+    for _, item, markers, rebuttal in ranked[:OPINION_LIMIT]:
+        text = " ".join(item["text"].split())
+        if len(text) > OPINION_EXCERPT_CHARS:
+            text = text[:OPINION_EXCERPT_CHARS].rstrip() + "…"
+        out.append({
+            "kind": item["kind"],
+            "subreddit": item["subreddit"],
+            "score": item["score"],
+            "permalink": item["permalink"],
+            "created_utc": item["created_utc"],
+            "markers": markers,
+            "quoted_rebuttal": rebuttal,
+            "text": text,
+        })
+    return out
 
 
 def _dormancy_gaps(timestamps: list[float]) -> list[dict]:
@@ -298,6 +361,9 @@ def analyze(raw: dict) -> dict:
         span_days = max(1, int((max(timestamps) - min(timestamps)) / 86400))
 
     public = _public_items(comments, submissions)
+    controversial = _controversial(public)
+    shown = {_sample_key(i) for i in (*sample_comments, *sample_posts, *controversial)}
+    opinions = _opinion_samples(public, shown)
     items = len(comments) + len(submissions)
     cadence = round(items / span_days, 2) if span_days else 0
 
@@ -317,7 +383,8 @@ def analyze(raw: dict) -> dict:
         "pages": raw.get("pages"),
         "removal": _removal_stats(comments, submissions),
         "interactions": _interactions(raw, ranked_subs),
-        "controversial_samples": _controversial(public),
+        "controversial_samples": controversial,
+        "opinion_samples": opinions,
         "behavioral_anomalies": _behavioral_anomalies(comments, submissions),
         "stylometry": _stylometry(public),
         "arctic_down": bool(raw.get("arctic_down")),

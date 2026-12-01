@@ -113,6 +113,15 @@ button.ghost {
   line-height: 1.45;
   margin: 8px 0 0;
 }
+.narrative.is-pending { opacity: 0.55; transition: opacity 0.3s; }
+.source.pending { color: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.source.pending::before { content: "◐ "; display: inline-block; animation: spin 1.2s linear infinite; }
+@keyframes pulse { 50% { opacity: 0.45; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .source.pending, .source.pending::before { animation: none; }
+}
+
 .narrative h4 {
   font-size: 15px;
   text-transform: uppercase;

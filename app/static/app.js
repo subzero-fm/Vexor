@@ -5,6 +5,7 @@ const errorEl = document.getElementById("error");
 const reportEl = document.getElementById("report");
 const runBtn = document.getElementById("run");
 const pagesSelect = document.getElementById("pages");
+let runId = 0; // bumps per lookup so a slow narrative can't land on a newer dossier
 
 const STATUS_LABEL = {
   active: "active",
@@ -42,6 +43,39 @@ function renderMarkdown(md) {
   flushPara();
   flushList();
   return out.join("");
+}
+
+function setSummary(text, source, pending = false, note = "") {
+  const el = document.getElementById("summary");
+  const label = document.getElementById("summary-source");
+  el.innerHTML = renderMarkdown(text);
+  el.classList.toggle("is-pending", pending);
+  label.classList.toggle("pending", pending);
+  label.textContent = pending
+    ? "Sonnet is generating the deep profile… showing the stats sketch meanwhile"
+    : (source === "claude" ? "claude narrative (local CLI)" : "stats sketch") + (note ? ` · ${note}` : "");
+}
+
+async function loadDeferredSummary(id, myRun) {
+  try {
+    const res = await fetch(`/api/summary/${encodeURIComponent(id)}`);
+    const data = await res.json();
+    if (myRun !== runId) return;
+    if (!res.ok) throw new Error(data.detail || "summary failed");
+    setSummary(
+      data.summary,
+      data.summary_source,
+      false,
+      data.summary_source === "claude" ? "" : "Claude unavailable or timed out"
+    );
+  } catch {
+    if (myRun !== runId) return;
+    const el = document.getElementById("summary");
+    el.classList.remove("is-pending");
+    const label = document.getElementById("summary-source");
+    label.classList.remove("pending");
+    label.textContent = "stats sketch · deep profile unavailable";
+  }
 }
 
 function rankedList(rows, render, emptyText) {
@@ -114,9 +148,7 @@ function render(data) {
   document.getElementById("removal").innerHTML =
     badge("deleted_by_user", "Deleted by user") + badge("removed_by_mod", "Removed by mod");
 
-  document.getElementById("summary").innerHTML = renderMarkdown(data.summary);
-  document.getElementById("summary-source").textContent =
-    data.summary_source === "claude" ? "claude narrative (local CLI)" : "stats sketch";
+  setSummary(data.summary, data.summary_source, data.summary_pending);
 
   const maxItems = Math.max(1, ...p.subreddits.map((s) => s.items));
   document.getElementById("subs").innerHTML = p.subreddits
@@ -235,15 +267,18 @@ async function analyze(username) {
   showError("");
   setBusy(true, "Reading public history…");
   try {
-    const res = await fetch("/api/analyze", {
+    const myRun = ++runId;
+    const res = await fetch("/api/analyze?defer_summary=true", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, pages: Number(pagesSelect.value) || 3 }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Lookup failed");
+    if (myRun !== runId) return;
     render(data);
     setBusy(false, data.demo ? "Demo dossier loaded." : `Dossier for u/${data.profile.username}.`);
+    if (data.summary_pending && data.summary_id) loadDeferredSummary(data.summary_id, myRun);
   } catch (err) {
     reportEl.hidden = true;
     showError(err.message);

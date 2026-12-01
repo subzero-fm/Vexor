@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import secrets
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -11,11 +15,55 @@ from app.analyzer import analyze
 from app.demo import demo_raw
 from app.account import ArchiveUnavailable, fetch_account
 from app.archive import DEFAULT_MAX_PAGES, MAX_PAGES_CAP, normalize_username
-from app.summarizer import claude_path, llm_summary
+from app.summarizer import claude_path, heuristic_summary, llm_summary
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="redditor-profile", version="0.1.0")
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+# Profiles awaiting a deferred narrative, keyed by an unguessable id. Held
+# server-side so /api/summary only ever summarizes profiles this server built;
+# it can't be used to pipe arbitrary text through the local `claude` login.
+PENDING_TTL = 15 * 60
+PENDING_MAX = 32
+_pending: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_pending_lock = threading.Lock()
+
+
+def _stash(profile: dict) -> str:
+    sid = secrets.token_urlsafe(16)
+    now = time.monotonic()
+    with _pending_lock:
+        for key in [k for k, (t, _) in _pending.items() if now - t > PENDING_TTL]:
+            del _pending[key]
+        _pending[sid] = (now, profile)
+        while len(_pending) > PENDING_MAX:
+            _pending.popitem(last=False)
+    return sid
+
+
+def _claim(sid: str) -> dict | None:
+    with _pending_lock:
+        entry = _pending.pop(sid, None)
+    if not entry or time.monotonic() - entry[0] > PENDING_TTL:
+        return None
+    return entry[1]
+
+
+def _respond(profile: dict, *, demo: bool, defer: bool) -> dict:
+    """Full response, or (defer) the dashboard now plus an id for the narrative."""
+    if defer and claude_path() is not None:
+        return {
+            "profile": profile,
+            "summary": heuristic_summary(profile),
+            "summary_source": "heuristic",
+            "summary_pending": True,
+            "summary_id": _stash(profile),
+            "demo": demo,
+        }
+    summary, source = llm_summary(profile)
+    return {"profile": profile, "summary": summary, "summary_source": source,
+            "summary_pending": False, "demo": demo}
 
 
 class AnalyzeRequest(BaseModel):
@@ -39,25 +87,24 @@ def health():
     }
 
 
+DEFER_HELP = "Return the dashboard immediately; fetch the Claude narrative from /api/summary/{summary_id}"
+
+
 @app.get("/api/demo")
-def demo():
-    profile = analyze(demo_raw())
-    summary, source = llm_summary(profile)
-    return {"profile": profile, "summary": summary, "summary_source": source, "demo": True}
+def demo(defer_summary: bool = Query(default=False, description=DEFER_HELP)):
+    return _respond(analyze(demo_raw()), demo=True, defer=defer_summary)
 
 
 @app.post("/api/analyze")
 def analyze_user(
     body: AnalyzeRequest,
     pages: int | None = Query(default=None, ge=1, le=MAX_PAGES_CAP, description="Overrides body.pages"),
+    defer_summary: bool = Query(default=False, description=DEFER_HELP),
 ):
     if normalize_username(body.username).lower() in {"demo", "demo_user"}:
-        return demo()
+        return demo(defer_summary=defer_summary)
     try:
         raw = fetch_account(body.username, pages=pages if pages is not None else body.pages)
-        profile = analyze(raw)
-        summary, source = llm_summary(profile)
-        return {"profile": profile, "summary": summary, "summary_source": source, "demo": False}
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -66,3 +113,14 @@ def analyze_user(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Archive lookup failed: {exc}") from exc
+    return _respond(analyze(raw), demo=False, defer=defer_summary)
+
+
+@app.get("/api/summary/{summary_id}")
+def deferred_summary(summary_id: str):
+    """One-shot: generates the narrative for a deferred /api/analyze result."""
+    profile = _claim(summary_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired summary id. Run the analysis again.")
+    summary, source = llm_summary(profile)
+    return {"summary": summary, "summary_source": source}
