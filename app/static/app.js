@@ -113,6 +113,7 @@ function setBusy(busy, label) {
   runBtn.disabled = busy;
   document.getElementById("demo").disabled = busy;
   pagesSelect.disabled = busy;
+  document.body.classList.toggle("is-busy", busy); // drives the scanning loader in style.css
   statusEl.textContent = label;
 }
 
