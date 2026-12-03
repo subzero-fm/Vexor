@@ -27,7 +27,7 @@ All heuristics are signals, not verdicts: a copy-paste FAQ answer, a night-shift
 Requires Python 3.12+.
 
 ```bash
-git clone https://github.com/<your-username>/Vexor.git
+git clone https://github.com/subzero-fm/Vexor.git
 cd Vexor
 python3 -m venv .venv
 source .venv/bin/activate
