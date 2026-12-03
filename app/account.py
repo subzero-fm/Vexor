@@ -81,6 +81,7 @@ def to_comment(c: dict) -> dict:
         "created_utc": _num(c.get("created_utc")),
         "permalink": _comment_permalink(c),
         "controversiality": _num(c.get("controversiality"), int),
+        "parent_id": str(c.get("parent_id") or ""),  # t1_ = reply in a thread, t3_ = top-level
         "removal_status": removal_status(c),
     }
 

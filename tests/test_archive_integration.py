@@ -582,7 +582,7 @@ def test_claude_success_pipes_packet_over_stdin_only(claude_on, tmp_path):
     packet = json.loads(rec["stdin"])
     assert set(packet) == {"account", "top_subreddits", "top_scoring", "lowest_scoring",
                            "opinion_samples", "anomalies", "removal_rates", "stylometry",
-                           "subreddit_matrix", "chronological_eras"}
+                           "automation_signals", "subreddit_matrix", "chronological_eras"}
     assert INJECTION in rec["stdin"]                             # delivered as data
     assert packet["lowest_scoring"][0]["score"] == -9
 
@@ -1133,3 +1133,113 @@ def test_mentions_never_reach_phrase_stats_or_packet():
     blob = json.dumps(summarizer.build_packet(p)).lower()
     assert "third" not in blob and "u/[user]" in blob
     assert not any("third" in ph["phrase"] for ph in p["stylometry"]["top_bigrams"] + p["stylometry"]["top_trigrams"])
+
+
+# ─── automation / bot-likelihood signals ─────────────────────────────────────
+
+import random
+
+_VOCAB = ("river garden lantern copper violin harbor meadow pixel quartz saddle "
+          "thunder velvet walnut yonder zephyr anchor bramble cobalt dune ember "
+          "fjord glacier hollow ivory juniper kettle lumen marble nectar orchard "
+          "pepper quiver russet spindle timber umber vortex willow yarrow zinnia").split()
+T0 = 1_700_000_000  # 2023-11-14 22:13 UTC
+
+
+def _bot_comment(n, ts, body, sub="AskReddit", parent="t3_thread"):
+    return {"id": f"b{n}", "subreddit": sub, "body": body, "score": 1, "created_utc": float(ts),
+            "permalink": f"https://www.reddit.com/r/{sub}/comments/t/_/b{n}/", "controversiality": 0,
+            "parent_id": parent, "removal_status": "active"}
+
+
+def _signals(comments, submissions=()):
+    raw = {"username": "subject", "comments": list(comments), "submissions": list(submissions)}
+    return analyzer.analyze(raw)["automation_signals"]
+
+
+def _words(rng, k=12):
+    return " ".join(rng.sample(_VOCAB, k))
+
+
+def test_automation_flags_html_and_llm_pipeline_leaks():
+    rng = random.Random(1)
+    comments = [_bot_comment(i, T0 + i * 5000 + rng.randint(0, 4000), _words(rng)) for i in range(30)]
+    comments += [
+        _bot_comment(100, T0 + 1, "<p>Great point, totally agree with this take.</p>"),
+        _bot_comment(101, T0 + 2, "Certainly! Here is a friendly reply about the topic."),
+        _bot_comment(102, T0 + 3, "Fish &amp;amp; chips &nbsp; is the best combo"),
+        # Not leaks: code subreddit, and markup quoted inside a code block.
+        _bot_comment(103, T0 + 4, "Wrap it in a <div> and use <br> tags", sub="webdev"),
+        _bot_comment(104, T0 + 5, "Use `<br>` or\n\n```\n<p>hi</p>\n```\nfor that."),
+    ]
+    s = _signals(comments)
+    leaks = s["markup_leaks"]
+    assert leaks["items"] == 3
+    assert leaks["html_tags"] == 2 and leaks["llm_artifacts"] == 1 and leaks["entities"] == 2
+    assert s["components"]["markup_leaks"] == 40
+    assert s["tier"] in {"MODERATE", "ELEVATED"}
+    assert s["flags"][0].startswith("Pipeline leak: 3 item(s)")
+
+
+def test_automation_flags_scripted_duplicate_cron_bot():
+    pitch = "check out this amazing limited deal on wireless earbuds with free shipping today only friends"
+    comments = []
+    for i in range(120):  # one comment every hour on the hour, round the clock
+        body = pitch if i % 2 else pitch.replace("friends", f"code{i % 7}")
+        comments.append(_bot_comment(i, T0 + i * 3600, body))
+    s = _signals(comments)
+    assert s["duplicates"]["ratio_pct"] == 100.0
+    assert s["duplicates"]["exact_repeats"] > 0 and s["duplicates"]["near_pairs"] > 0
+    assert s["cadence"]["interval_cv"] == 0.0
+    assert s["circadian"]["quiet_window_share_pct"] == 25.0
+    assert s["thread_depth"]["engagement_ratio"] == 0.0
+    assert {"duplicates", "interval_regularity", "circadian", "thread_depth"} <= set(s["components"])
+    assert s["tier"] == "ELEVATED" and s["bot_score"] >= 55
+    assert any(f.startswith("Clockwork cadence: inter-item gap CV 0.0") for f in s["flags"])
+
+
+def test_automation_flags_24_7_drive_by_commenter():
+    rng = random.Random(7)
+    ts, comments = T0, []
+    for i in range(200):  # memoryless gaps (CV ~1): irregular, but never sleeps
+        ts += rng.expovariate(1 / 2400) + 30
+        comments.append(_bot_comment(i, ts, _words(rng), parent="t3_drive"))
+    s = _signals(comments)
+    assert s["duplicates"]["duplicated_items"] == 0
+    assert s["cadence"]["interval_cv"] >= 0.7 and "interval_regularity" not in s["components"]
+    assert s["circadian"]["quiet_window_share_pct"] >= 15
+    assert s["thread_depth"] == {"top_level_comments": 200, "deep_replies": 0, "submissions": 0, "engagement_ratio": 0.0}
+    assert {"circadian", "thread_depth"} <= set(s["components"])
+    assert s["tier"] in {"MODERATE", "ELEVATED"}
+    assert any(f.startswith("No sleep dip") for f in s["flags"])
+    assert any(f.startswith("Drive-by pattern: 200 top-level") for f in s["flags"])
+
+
+def test_automation_organic_human_baseline_is_clean():
+    from app.account import to_comment
+    assert to_comment(dict(BASE, id="z", body="x", parent_id="t1_abc"))["parent_id"] == "t1_abc"
+
+    rng = random.Random(3)
+    comments, n = [], 0
+    for day in range(40):  # evening sessions only (14:00-23:00 UTC), bursty
+        for _ in range(rng.randint(0, 3)):
+            start = T0 - (T0 % 86400) + day * 86400 + rng.randint(14, 21) * 3600
+            for k in range(rng.randint(1, 4)):
+                parent = "t1_reply" if rng.random() < 0.6 else "t3_post"
+                comments.append(_bot_comment(n, start + k * rng.randint(60, 900), _words(rng), parent=parent))
+                n += 1
+    comments.append(_bot_comment(n, T0, "Try:\n\n    <div class='x'></div>\n\nworks for me"))  # indented code
+    s = _signals(comments)
+    assert s["components"] == {} and s["bot_score"] == 0 and s["tier"] == "LOW"
+    assert s["flags"] == [analyzer.CLEAN_FLAG]
+    assert s["circadian"]["quiet_window_share_pct"] < 5
+    assert s["thread_depth"]["engagement_ratio"] > 0.4
+
+    packet = summarizer.build_packet({"automation_signals": s})
+    assert "quiet_window_start_utc" not in json.dumps(packet)   # no timezone hint for the model
+    assert packet["automation_signals"]["circadian"]["quiet_window_share_pct"] == s["circadian"]["quiet_window_share_pct"]
+
+
+def test_automation_prompt_requests_signal_bullet():
+    prompt = summarizer.SYSTEM_PROMPT
+    assert "**Automation Signals:**" in prompt and "never which hours" in prompt

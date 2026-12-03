@@ -258,6 +258,8 @@ function render(data) {
     ? phrases.map((ph) => `<li>${escapeHtml(ph.phrase)} ${ph.count}</li>`).join("")
     : `<li>No recurring phrases yet.</li>`;
 
+  renderAutomation(p.automation_signals || {});
+
   const pct = (x) => `${Math.round((x || 0) * 100)}%`;
   const matrix = p.subreddit_matrix || [];
   document.getElementById("matrix").innerHTML = matrix.length
@@ -309,6 +311,47 @@ function render(data) {
       `<span>${fmt.format(s.count)}</span></li>`,
     data.demo ? "Not available for the demo." : "No subreddit data (Arctic Shift unavailable or none recorded)."
   );
+}
+
+function renderAutomation(a) {
+  const score = Math.max(0, Math.min(100, a.bot_score || 0));
+  const tier = ["LOW", "MODERATE", "ELEVATED"].includes(a.tier) ? a.tier : "LOW";
+  const comps = a.components || {};
+  document.getElementById("bot-score").textContent = score;
+  const tierEl = document.getElementById("bot-tier");
+  tierEl.textContent = tier;
+  tierEl.className = `tier tier-${tier.toLowerCase()}`;
+  const meter = document.getElementById("bot-meter");
+  meter.style.width = `${score}%`;
+  meter.className = `bot-fill meter-${tier.toLowerCase()}`;
+
+  const lk = a.markup_leaks || {}, dp = a.duplicates || {}, ci = a.circadian || {};
+  const cd = a.cadence || {}, th = a.thread_depth || {}, tx = a.text_patterns || {};
+  const na = (v, fn = (x) => x) => (v === null || v === undefined ? "n/a" : fn(v));
+  const tiles = [
+    ["markup_leaks", "Markup / pipeline leaks", `${lk.items || 0}`, `${lk.hits || 0} hits`],
+    ["duplicates", "Duplicate ratio", `${dp.ratio_pct || 0}%`, `${dp.duplicated_items || 0}/${dp.eligible || 0} items`],
+    ["circadian", "Quietest 6h window", na(ci.quiet_window_share_pct, (v) => `${v}%`), `${ci.active_hours ?? 0}/24 hrs active`],
+    ["interval_regularity", "Interval CV", na(cd.interval_cv), na(cd.median_gap_minutes, (v) => `median ${v} min`)],
+    ["burst", "Peak day volume", `${cd.peak_day_items || 0}`, `${cd.burst_days || 0} days >50`],
+    ["thread_depth", "Engagement ratio", na(th.engagement_ratio), `${th.deep_replies || 0} deep · ${th.top_level_comments || 0} top`],
+    ["llm_slop", "AI boilerplate", `${tx.slop_items_pct || 0}%`, `${tx.slop_phrase_hits || 0} phrases`],
+    ["link_spam", "Bare-link comments", `${tx.link_only_pct || 0}%`, `${tx.link_only_comments || 0} items`],
+  ];
+  document.getElementById("bot-metrics").innerHTML = tiles
+    .map(([key, label, value, detail]) => {
+      const pts = comps[key];
+      return `<div class="stat${pts ? " hot" : ""}">` +
+        `<b>${escapeHtml(String(value))}${pts ? `<i class="pts">+${pts}</i>` : ""}</b>` +
+        `<span>${label}</span><small>${escapeHtml(String(detail))}</small></div>`;
+    })
+    .join("");
+
+  const flags = a.flags && a.flags.length ? a.flags : [];
+  const clean = !Object.keys(comps).length;
+  document.getElementById("bot-flags").innerHTML = flags
+    .map((f) => `<li class="${clean ? "clean" : "hit"}">${escapeHtml(f)}</li>`)
+    .join("");
 }
 
 function escapeHtml(str) {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -410,6 +411,273 @@ def _interactions(raw: dict, sampled_subs: list[dict]) -> dict:
     }
 
 
+# ─── automation / bot-likelihood signals ─────────────────────────────────────
+# Heuristics, not proof: each signal has an innocent explanation on its own
+# (a copy-paste FAQ answer, a night-shift worker, a power user). The score only
+# says how many independent layers point the same way, and every point it
+# awards is itemised in "components" so the number stays auditable.
+
+# Subreddits where literal HTML, entities and templating are normal content.
+CODE_SUBS = {
+    "programming", "learnprogramming", "askprogramming", "coding", "codinghelp",
+    "python", "learnpython", "django", "flask", "javascript", "learnjavascript",
+    "typescript", "node", "reactjs", "vuejs", "angular", "webdev", "web_design",
+    "frontend", "html", "css", "php", "java", "csharp", "cpp", "golang", "rust",
+    "ruby", "rails", "swift", "kotlin", "sysadmin", "devops", "bash", "linux",
+    "commandline", "selfhosted", "homelab", "regex", "json", "chatgptcoding",
+}
+_CODE_BLOCK_RE = re.compile(r"(?s:```.*?```)|`[^`\n]+`|^(?: {4}|\t)[^\n]*$", re.MULTILINE)
+_HTML_TAG_RE = re.compile(r"<\s*(?:p|br|div|span)\b[^>]*>|<\s*/\s*(?:p|div|span)\s*>|<a\s+href", re.IGNORECASE)
+# Reddit stores & < > once-escaped, so a single "&amp;" is normal; these are not.
+_ENTITY_RE = re.compile(r"&amp;(?:amp|lt|gt|quot|#\d+);|&nbsp;|&quot;|&#0?39;|&#x27;", re.IGNORECASE)
+_LLM_ARTIFACT_RE = re.compile(
+    r"\bas an ai\b|\bas a large language model\b|certainly! here|\bi cannot fulfill\b"
+    r"|\bregenerate response\b|\{\s*\"comment\"\s*:|\{\{",
+    re.IGNORECASE,
+)
+SLOP_PHRASES = (
+    "it's important to note", "it is important to note", "delve into", "delves into",
+    "in conclusion", "it's crucial to", "it is crucial to", "on the other hand, it's crucial",
+    "a testament to", "navigate the complexities", "rich tapestry", "in today's fast-paced",
+    "ever-evolving landscape", "i hope this helps", "let's dive in",
+)
+_SLOP_RE = re.compile("|".join(re.escape(p) for p in SLOP_PHRASES), re.IGNORECASE)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+\S", re.MULTILINE)
+
+DUP_MIN_TOKENS = 5           # "thanks!" twice is not a script
+DUP_JACCARD = 0.85
+DUP_MAX_ITEMS = 800          # newest items compared pairwise (bounded cost)
+CIRCADIAN_MIN_ITEMS = 48
+CADENCE_MIN_GAPS = 20
+BURST_ITEMS_PER_DAY = 50
+DEPTH_MIN_COMMENTS = 20
+TIER_MODERATE = 25
+TIER_ELEVATED = 55
+CLEAN_FLAG = "Organic human variance and multi-turn engagement observed"
+
+
+def _strip_code(text: str) -> str:
+    return _CODE_BLOCK_RE.sub(" ", text)
+
+
+def _markup_leaks(public: list[dict]) -> dict:
+    counts = {"html_tags": 0, "entities": 0, "llm_artifacts": 0}
+    items = 0
+    for i in public:
+        if i["subreddit"].lower() in CODE_SUBS:
+            continue
+        text = _strip_code(i["text"])
+        found = {
+            "html_tags": len(_HTML_TAG_RE.findall(text)),
+            "entities": len(_ENTITY_RE.findall(text)),
+            "llm_artifacts": len(_LLM_ARTIFACT_RE.findall(text)),
+        }
+        if any(found.values()):
+            items += 1
+            for k, v in found.items():
+                counts[k] += v
+    return {"items": items, "hits": sum(counts.values()), **counts}
+
+
+def _duplicates(public: list[dict]) -> dict:
+    newest = sorted(public, key=lambda i: i["created_utc"], reverse=True)[:DUP_MAX_ITEMS]
+    token_sets = []
+    for i in newest:
+        toks = _TOKEN_RE.findall(_own_words(i["text"]).lower())
+        if len(toks) >= DUP_MIN_TOKENS:
+            token_sets.append(frozenset(toks))
+    n = len(token_sets)
+    copies = Counter(token_sets)                 # exact repeats collapse here
+    uniques = list(copies)
+    dup = [copies[u] > 1 for u in uniques]
+    # Near-duplicates among distinct texts, via prefix filtering: with tokens in
+    # one global rarest-first order, two sets with Jaccard >= t must share a
+    # token within each one's first |x| - ceil(t*|x|) + 1 tokens. An inverted
+    # index over those prefixes yields the only pairs worth comparing.
+    freq = Counter(tok for u in uniques for tok in u)
+    index: dict[str, list[int]] = defaultdict(list)
+    near = 0
+    for k, u in enumerate(uniques):
+        toks = sorted(u, key=lambda t: (freq[t], t))
+        cands: set[int] = set()
+        for tok in toks[: len(toks) - math.ceil(DUP_JACCARD * len(toks)) + 1]:
+            cands.update(index[tok])
+            index[tok].append(k)
+        for j in cands:
+            o = uniques[j]
+            if len(u & o) / len(u | o) > DUP_JACCARD:
+                near += 1
+                dup[k] = dup[j] = True
+    exact = n - len(uniques)
+    flagged = sum(copies[u] for u, d in zip(uniques, dup) if d)
+    return {
+        "eligible": n,
+        "exact_repeats": exact,
+        "near_pairs": near,
+        "duplicated_items": flagged,
+        "ratio_pct": round(100 * flagged / n, 1) if n else 0.0,
+    }
+
+
+def _circadian(timestamps: list[float]) -> dict:
+    hours = [0] * 24
+    for ts in timestamps:
+        hours[_utc(ts).hour] += 1
+    total = len(timestamps)
+    if total < CIRCADIAN_MIN_ITEMS:
+        return {"items": total, "quiet_window_share_pct": None, "quiet_window_start_utc": None,
+                "active_hours": sum(1 for h in hours if h)}
+    window = [sum(hours[(s + k) % 24] for k in range(6)) for s in range(24)]
+    start = min(range(24), key=lambda s: window[s])
+    return {
+        "items": total,
+        # Uniform round-the-clock activity puts 25% in any 6h window; a human
+        # sleep dip usually leaves well under 10% there.
+        "quiet_window_share_pct": round(100 * window[start] / total, 1),
+        "quiet_window_start_utc": start,
+        "active_hours": sum(1 for h in hours if h),
+    }
+
+
+def _cadence(timestamps: list[float]) -> dict:
+    ts = sorted(timestamps)
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    per_day = Counter(_utc(t).date().isoformat() for t in ts)
+    peak_day, peak = per_day.most_common(1)[0] if per_day else (None, 0)
+    out = {
+        "gaps": len(gaps),
+        "interval_cv": None,
+        "median_gap_minutes": None,
+        "peak_day": peak_day,
+        "peak_day_items": peak,
+        "burst_days": sum(1 for v in per_day.values() if v > BURST_ITEMS_PER_DAY),
+    }
+    if len(gaps) >= CADENCE_MIN_GAPS:
+        mean = sum(gaps) / len(gaps)
+        if mean > 0:
+            sd = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5
+            out["interval_cv"] = round(sd / mean, 2)
+        out["median_gap_minutes"] = round(sorted(gaps)[len(gaps) // 2] / 60, 1)
+    return out
+
+
+def _thread_depth(comments: list[dict], submissions: list[dict]) -> dict:
+    parents = [str(c.get("parent_id") or "") for c in comments]
+    deep = sum(1 for p in parents if p.startswith("t1_"))
+    top = sum(1 for p in parents if p.startswith("t3_"))
+    known = deep + top
+    engaged = deep + len(submissions)
+    return {
+        "top_level_comments": top,
+        "deep_replies": deep,
+        "submissions": len(submissions),
+        # Share of activity that opens a thread or continues a conversation,
+        # versus drive-by top-level replies. None when the archive lacks parent ids.
+        "engagement_ratio": round(engaged / (engaged + top), 2) if known >= DEPTH_MIN_COMMENTS else None,
+    }
+
+
+def _slop_and_links(public: list[dict]) -> dict:
+    words = slop_hits = slop_items = listicles = link_only = n_comments = 0
+    for i in public:
+        text = i["text"]
+        words += len(text.split())
+        hits = len(_SLOP_RE.findall(text))
+        slop_hits += hits
+        slop_items += bool(hits)
+        if i["kind"] != "comment":
+            continue
+        n_comments += 1
+        casual = i["subreddit"].lower() not in CODE_SUBS
+        if casual and len(_BULLET_LINE_RE.findall(text)) >= 3:
+            listicles += 1
+        if _URL_RE.search(text) and len(_URL_RE.sub(" ", text).split()) < 4:
+            link_only += 1
+    n = len(public)
+    return {
+        "slop_phrase_hits": slop_hits,
+        "slop_per_1k_words": round(1000 * slop_hits / words, 2) if words else 0.0,
+        "slop_items_pct": round(100 * slop_items / n, 1) if n else 0.0,
+        "listicle_comments": listicles,
+        "link_only_comments": link_only,
+        "link_only_pct": round(100 * link_only / n_comments, 1) if n_comments else 0.0,
+    }
+
+
+def _automation_signals(comments: list[dict], submissions: list[dict], public: list[dict]) -> dict:
+    timestamps = [float(i.get("created_utc") or 0) for i in (*comments, *submissions)]
+    timestamps = [t for t in timestamps if t]
+    leaks = _markup_leaks(public)
+    dups = _duplicates(public)
+    circ = _circadian(timestamps)
+    cad = _cadence(timestamps)
+    depth = _thread_depth(comments, submissions)
+    text = _slop_and_links(public)
+
+    points: dict[str, int] = {}
+    flags: list[str] = []
+
+    if leaks["items"]:
+        points["markup_leaks"] = 40 if leaks["items"] >= 3 else 30
+        kinds = ", ".join(f"{leaks[k]} {k.replace('_', ' ')}" for k in ("html_tags", "entities", "llm_artifacts") if leaks[k])
+        flags.append(f"Pipeline leak: {leaks['items']} item(s) carry raw markup or LLM/scraper artifacts ({kinds})")
+
+    if dups["eligible"] >= 10 and dups["ratio_pct"] >= 10:
+        r = dups["ratio_pct"]
+        points["duplicates"] = 20 if r >= 50 else 14 if r >= 25 else 7
+        flags.append(f"{r}% of {dups['eligible']} substantive items are exact or >85% near-duplicates")
+
+    share = circ["quiet_window_share_pct"]
+    if share is not None and share >= 12:
+        points["circadian"] = 15 if share >= 20 else 10 if share >= 15 else 5
+        flags.append(f"No sleep dip: the quietest 6-hour UTC window still holds {share}% of activity "
+                     f"(~25% = perfectly uniform; active in {circ['active_hours']}/24 hours)")
+
+    cv = cad["interval_cv"]
+    if cv is not None and cv < 0.7:
+        points["interval_regularity"] = 15 if cv < 0.3 else 10 if cv < 0.5 else 4
+        flags.append(f"Clockwork cadence: inter-item gap CV {cv} (humans are bursty, typically >1); "
+                     f"median gap {cad['median_gap_minutes']} min")
+
+    if cad["peak_day_items"] > BURST_ITEMS_PER_DAY:
+        points["burst"] = 10 if cad["peak_day_items"] > 2 * BURST_ITEMS_PER_DAY else 7
+        flags.append(f"Volume burst: {cad['peak_day_items']} items on {cad['peak_day']}; "
+                     f"{cad['burst_days']} day(s) over {BURST_ITEMS_PER_DAY}")
+
+    ratio = depth["engagement_ratio"]
+    if ratio is not None and ratio < 0.2:
+        points["thread_depth"] = 10 if ratio < 0.1 else 6
+        flags.append(f"Drive-by pattern: {depth['top_level_comments']} top-level comments vs "
+                     f"{depth['deep_replies']} deep replies + {depth['submissions']} posts (engagement ratio {ratio})")
+
+    if text["slop_phrase_hits"] >= 3 and (text["slop_items_pct"] >= 10 or text["listicle_comments"] >= 5):
+        points["llm_slop"] = 10 if text["slop_items_pct"] >= 25 else 6
+        flags.append(f"AI-boilerplate density: {text['slop_phrase_hits']} stock phrases in "
+                     f"{text['slop_items_pct']}% of items; {text['listicle_comments']} listicle comments in casual subs")
+
+    if text["link_only_comments"] >= 5 and text["link_only_pct"] >= 20:
+        points["link_spam"] = 10 if text["link_only_pct"] >= 40 else 6
+        flags.append(f"Link-drop pattern: {text['link_only_comments']} comments ({text['link_only_pct']}%) are a bare URL")
+
+    score = min(100, sum(points.values()))
+    tier = "ELEVATED" if score >= TIER_ELEVATED else "MODERATE" if score >= TIER_MODERATE else "LOW"
+    if leaks["items"] and tier == "LOW":
+        tier = "MODERATE"  # a leak is never "low", whatever else looks human
+    return {
+        "bot_score": score,
+        "tier": tier,
+        "flags": flags or [CLEAN_FLAG],
+        "components": points,
+        "items_considered": len(timestamps),
+        "markup_leaks": leaks,
+        "duplicates": dups,
+        "circadian": circ,
+        "cadence": cad,
+        "thread_depth": depth,
+        "text_patterns": text,
+    }
+
+
 def analyze(raw: dict) -> dict:
     comments = raw.get("comments") or []
     submissions = raw.get("submissions") or []
@@ -513,6 +781,7 @@ def analyze(raw: dict) -> dict:
         "public_item_count": len(public),
         "behavioral_anomalies": _behavioral_anomalies(comments, submissions),
         "stylometry": _stylometry(public),
+        "automation_signals": _automation_signals(comments, submissions, public),
         "arctic_down": bool(raw.get("arctic_down")),
         "is_mod": raw.get("is_mod", False),
         "is_gold": raw.get("is_gold", False),

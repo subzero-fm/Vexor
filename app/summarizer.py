@@ -54,7 +54,11 @@ arguments shift by venue. "chronological_eras" = early/mid/recent thirds of the
 timeline with cadence, subreddits and era-specific opinion excerpts: describe change
 over time. "archive_digests" (large accounts only) = condensed notes covering the
 full public archive chunk by chunk, oldest first; treat them as the broadest
-evidence and the excerpts as illustrations.
+evidence and the excerpts as illustrations. "automation_signals" = heuristic
+bot/automation telemetry: a 0-100 bot_score and tier, the itemised points behind it
+("components"), evidence "flags", and raw metrics (markup_leaks, duplicates,
+circadian quiet-window share, cadence interval_cv and bursts, thread_depth
+engagement_ratio, text_patterns for AI-boilerplate and bare-link comments).
 
 Hard privacy rules:
 - Do NOT state or guess a real name, age, gender, location, timezone, nationality,
@@ -86,6 +90,13 @@ Guidance per section:
    questions, how they quote and rebut others, recurring phrases, length.
 5. Interest shifts across subreddits, dormancy gaps, cadence, and deletion/removal
    rates. Interpret patterns; don't speculate about personal reasons.
+   Include exactly one bullet led by "**Automation Signals:**" that evaluates
+   automation_signals with concrete numbers: bot_score and tier, cadence regularity
+   (interval_cv, peak-day volume), the circadian quiet-window share (describe only
+   how deep the dip is, never which hours it falls in), thread depth
+   (engagement_ratio), and any markup_leaks, llm boilerplate, or bare-link counts.
+   These are heuristics with innocent explanations, not proof: say what points
+   toward or away from automation, and never call the account a bot outright.
 6. A critical-thinking stress-test of the recurring arguments themselves, judging
    the logic rather than the person. Exactly four bullets with these lead-ins:
 {chr(10).join(f"   - **{lead}:**" for lead in QUALITY_LEADS)}
@@ -120,6 +131,15 @@ FORMAT (every section):
   "- **Thin sample:** …" bullet rather than padding with trivia.
 After the last section, add one italic line noting this reflects a limited public
 sample. No preamble."""
+
+
+def _automation_packet(signals: dict) -> dict:
+    """Bot telemetry minus the quiet window's position: which UTC hours an
+    account sleeps in is a timezone hint, so only the dip's depth is sent."""
+    out = dict(signals)
+    if "circadian" in out:
+        out["circadian"] = {k: v for k, v in out["circadian"].items() if k != "quiet_window_start_utc"}
+    return out
 
 
 def build_packet(profile: dict) -> dict:
@@ -167,6 +187,7 @@ def build_packet(profile: dict) -> dict:
             "removed_by_mod_pct": (removal.get("removed_by_mod") or {}).get("pct", 0.0),
         },
         "stylometry": profile.get("stylometry") or {},
+        "automation_signals": _automation_packet(profile.get("automation_signals") or {}),
         "subreddit_matrix": profile.get("subreddit_matrix") or [],
         "chronological_eras": [
             {k: v for k, v in era.items() if k != "opinion_samples"}

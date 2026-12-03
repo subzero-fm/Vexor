@@ -124,6 +124,24 @@
           </section>
         </div>
 
+        <section class="panel bot-card">
+          <h3>Automation // Bot signal telemetry</h3>
+          <div class="bot-head">
+            <div class="bot-readout">
+              <b id="bot-score">0</b><span>/100</span>
+              <em id="bot-tier" class="tier tier-low">LOW</em>
+            </div>
+            <div class="bot-meter" aria-hidden="true">
+              <div id="bot-meter" class="bot-fill"></div>
+              <i class="bot-tick" style="left:25%"><span>MOD</span></i>
+              <i class="bot-tick" style="left:55%"><span>ELEV</span></i>
+            </div>
+          </div>
+          <div class="stats bot-metrics" id="bot-metrics"></div>
+          <ul class="bot-flags" id="bot-flags"></ul>
+          <p class="hint">Heuristic signals, not proof. Copy-paste answers, night shifts, and power users trip single layers; the score counts how many independent layers agree.</p>
+        </section>
+
         <section class="voice panel">
           <h3>Voice &amp; tone</h3>
           <div class="stats tone" id="tone"></div>
