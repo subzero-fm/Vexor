@@ -54,11 +54,21 @@ arguments shift by venue. "chronological_eras" = early/mid/recent thirds of the
 timeline with cadence, subreddits and era-specific opinion excerpts: describe change
 over time. "archive_digests" (large accounts only) = condensed notes covering the
 full public archive chunk by chunk, oldest first; treat them as the broadest
-evidence and the excerpts as illustrations. "automation_signals" = heuristic
-bot/automation telemetry: a 0-100 bot_score and tier, the itemised points behind it
-("components"), evidence "flags", and raw metrics (markup_leaks, duplicates,
-circadian quiet-window share, cadence interval_cv and bursts, thread_depth
-engagement_ratio, text_patterns for AI-boilerplate and bare-link comments).
+evidence and the excerpts as illustrations. "cadence_diagnostics" = heuristic
+bot/inauthenticity telemetry: a 0-100 bot_score, tier and status label, the itemised
+points behind it ("components"), evidence "flags", and raw metrics (markup_leaks,
+duplicates, circadian quiet-window share, cadence interval_cv and bursts,
+thread_depth engagement_ratio, text_patterns for AI-boilerplate and bare-link
+comments, dormant_pivots, single-subreddit concentration, off_platform solicitation).
+"reception_baseline" = outlier-resistant scores for comments and posts separately:
+median, IQR (p25-p75), 10% trimmed mean, and a breakdown into breakout (>=10),
+positive (2-9), baseline (1) and downvoted (<=0) shares; prefer these over raw averages.
+"civility_metrics" = helpful/constructive rate, directed-hostility rate (second-person
+attacks only, not casual swearing), a 0-100 civility_score (65 = neutral) and tier.
+subreddit_matrix rows also carry per-venue removed_by_mod_pct / deleted_by_user_pct
+(status counts only). "long_form_samples" = up to 5 dated high-effort excerpts over
+500 characters. "subreddit_overlap" = all-time top subreddits (archive totals) vs the
+top subreddits in this recent sample, with names found in only one of the two lists.
 
 Hard privacy rules:
 - Do NOT state or guess a real name, age, gender, location, timezone, nationality,
@@ -87,14 +97,22 @@ Guidance per section:
 3. Topics, claims, or framings that draw downvotes or rebuttals, and whether it
    looks like tone, substance, or venue. Low score is not wrongness; be fair.
 4. How they argue: evidence vs assertion, hedging vs certainty, sarcasm or humor,
-   questions, how they quote and rebut others, recurring phrases, length.
+   questions, how they quote and rebut others, recurring phrases, length. Weave in
+   civility_metrics with numbers: the helpful/constructive rate against the
+   directed-hostility rate, and the civility tier. Hostility here means attacks
+   aimed at another user, not swearing; don't inflate a low rate into a pattern.
 5. Interest shifts across subreddits, dormancy gaps, cadence, and deletion/removal
-   rates. Interpret patterns; don't speculate about personal reasons.
+   rates. Interpret patterns; don't speculate about personal reasons. Cite typical
+   reception from reception_baseline (median and 10% trimmed mean per comment/post,
+   plus the breakdown) rather than raw averages, compare per-venue removed/deleted
+   rates from subreddit_matrix, and use subreddit_overlap to contrast all-time venues
+   with the recent sample.
    Include exactly one bullet led by "**Automation Signals:**" that evaluates
-   automation_signals with concrete numbers: bot_score and tier, cadence regularity
+   cadence_diagnostics with concrete numbers: bot_score and status, cadence regularity
    (interval_cv, peak-day volume), the circadian quiet-window share (describe only
    how deep the dip is, never which hours it falls in), thread depth
-   (engagement_ratio), and any markup_leaks, llm boilerplate, or bare-link counts.
+   (engagement_ratio), dormant pivots, single-subreddit concentration, off-platform
+   solicitation, and any markup_leaks, llm boilerplate, or bare-link counts.
    These are heuristics with innocent explanations, not proof: say what points
    toward or away from automation, and never call the account a bot outright.
 6. A critical-thinking stress-test of the recurring arguments themselves, judging
@@ -107,6 +125,15 @@ Guidance per section:
    sarcasm, or tone critiques standing in for evidence). Epistemic Standard = what
    kinds of evidence, nuance, or framing the writing itself engages with, concedes
    to, or treats as persuasive in the sampled threads. Describe; don't prescribe.
+   After the four, add one bullet led by "**Cross-Thread Consistency:**". Strict
+   rules: no guessing or speculation. Use only dated verbatim quotes: the "claims"
+   in archive_digests and the dated long_form_samples. Flag a conflict ONLY when two
+   dated public quotes directly contradict each other on the same specific point,
+   and not when one is simply an update: views changing across months or years is
+   normal evolution, so say so rather than calling it inconsistency. Cite it as
+   Quote A ("…", YYYY-MM-DD, r/sub) vs Quote B ("…", YYYY-MM-DD, r/sub). If there
+   is no such pair, the bullet is exactly: "No verified cross-thread contradictions
+   detected in the sampled archive."
 
 Synthesize across the WHOLE packet: archive_digests (when present), all three
 excerpt lists, subreddit_matrix, and chronological_eras. Each bullet must describe a
@@ -116,7 +143,8 @@ own terms; the no-labels rule above still applies.
 
 FORMAT (every section):
 - Bullets only, no paragraphs or nested bullets. 5–6 bullets per section, except
-  section 6, which has exactly its 4 lead-ins above.
+  section 6, which has exactly its 4 lead-ins above plus the Cross-Thread
+  Consistency bullet.
 - Every bullet has this structure, as 3–4 rich, analytical sentences:
   1. "- **Bold Pattern Lead-In:** " is a 3–5 word synthesis of an overarching
      behavioral or rhetorical pattern, or a pattern in the positions argued.
@@ -140,6 +168,22 @@ def _automation_packet(signals: dict) -> dict:
     if "circadian" in out:
         out["circadian"] = {k: v for k, v in out["circadian"].items() if k != "quiet_window_start_utc"}
     return out
+
+
+def _overlap_delta(profile: dict, k: int = 10) -> dict:
+    """All-time top subreddits vs the recent sample's. Subreddit names and
+    counts only: the interaction graph's usernames never leave the analyzer."""
+    all_time = [{"name": r["name"], "count": r["count"]}
+                for r in ((profile.get("interactions") or {}).get("subreddits") or [])[:k]]
+    recent = [{"name": r["name"], "items": r["items"]} for r in (profile.get("subreddits") or [])[:k]]
+    at_names = {r["name"].lower() for r in all_time}
+    rc_names = {r["name"].lower() for r in recent}
+    return {
+        "all_time_top": all_time,
+        "recent_sample_top": recent,
+        "only_all_time": [r["name"] for r in all_time if r["name"].lower() not in rc_names],
+        "only_recent": [r["name"] for r in recent if r["name"].lower() not in at_names] if all_time else [],
+    }
 
 
 def build_packet(profile: dict) -> dict:
@@ -187,7 +231,14 @@ def build_packet(profile: dict) -> dict:
             "removed_by_mod_pct": (removal.get("removed_by_mod") or {}).get("pct", 0.0),
         },
         "stylometry": profile.get("stylometry") or {},
-        "automation_signals": _automation_packet(profile.get("automation_signals") or {}),
+        "cadence_diagnostics": _automation_packet(profile.get("cadence_diagnostics") or {}),
+        "reception_baseline": profile.get("reception_baseline") or {},
+        "civility_metrics": profile.get("civility_metrics") or {},
+        "long_form_samples": [
+            {**{k: i[k] for k in ("kind", "subreddit", "score", "date")}, "text": _r(i["text"])}
+            for i in profile.get("long_form_samples") or []
+        ],
+        "subreddit_overlap": _overlap_delta(profile),
         "subreddit_matrix": profile.get("subreddit_matrix") or [],
         "chronological_eras": [
             {k: v for k, v in era.items() if k != "opinion_samples"}
@@ -221,13 +272,17 @@ Privacy rules (strict):
   profile personality or psychology.
 
 Reply with ONE JSON object and nothing else (no prose, no code fences):
-{"arguments": [...], "expertise": [...], "friction": [...], "quotes": [...]}
+{"arguments": [...], "expertise": [...], "friction": [...], "quotes": [...], "claims": [...]}
 - arguments: up to 8 recurring positions they argue, in their own terms, with subreddit.
 - expertise: up to 6 subjects where they show depth or detail.
 - friction: up to 5 themes tied to low scores or rebuttal exchanges.
 - quotes: up to 6 short verbatim phrases (max 25 words each) that capture their voice,
   formatted "r/<subreddit>: <phrase>".
-Keep the whole object under 300 words."""
+- claims: up to 6 explicit factual claims or absolute rules the author states
+  ("X always...", "Y never...", "the only way is..."), each as {"date": "<the item's date>",
+  "subreddit": "<subreddit>", "quote": "<verbatim, max 30 words>"}. Copy the item's
+  own date and subreddit exactly; skip anything you would have to paraphrase.
+Keep the whole object under 380 words."""
 
 
 def claude_args(exe: str, model: str | None = None, system_prompt: str | None = None) -> list[str]:

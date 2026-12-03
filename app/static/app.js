@@ -258,13 +258,16 @@ function render(data) {
     ? phrases.map((ph) => `<li>${escapeHtml(ph.phrase)} ${ph.count}</li>`).join("")
     : `<li>No recurring phrases yet.</li>`;
 
-  renderAutomation(p.automation_signals || {});
+  renderAutomation(p.cadence_diagnostics || {});
+  renderReception(p.reception_baseline || {});
+  renderCivility(p.civility_metrics || {});
 
   const pct = (x) => `${Math.round((x || 0) * 100)}%`;
   const matrix = p.subreddit_matrix || [];
   document.getElementById("matrix").innerHTML = matrix.length
     ? `<thead><tr><th>Community</th><th>Items</th><th>Avg score</th><th>Avg words</th>` +
-      `<th>Argument</th><th>Rebuttal</th><th>Top phrases</th></tr></thead><tbody>` +
+      `<th>Argument</th><th>Rebuttal</th><th title="Share of all fetched items in this community removed by moderators">Mod-removed</th>` +
+      `<th title="Share of all fetched items in this community deleted by the author">Self-deleted</th><th>Top phrases</th></tr></thead><tbody>` +
       matrix.map((r) => `<tr>
           <td>r/${escapeHtml(r.subreddit)}</td>
           <td>${fmt.format(r.items)}</td>
@@ -272,6 +275,8 @@ function render(data) {
           <td>${r.avg_words}</td>
           <td>${pct(r.argument_marker_rate)}</td>
           <td>${pct(r.quote_rebuttal_rate)}</td>
+          <td class="${r.removed_by_mod_pct >= 10 ? "score-neg" : ""}">${r.removed_by_mod_pct ?? 0}%</td>
+          <td>${r.deleted_by_user_pct ?? 0}%</td>
           <td class="phrases">${(r.top_phrases || []).map((ph) => escapeHtml(ph.phrase)).join(" · ") || "—"}</td>
         </tr>`).join("") + "</tbody>"
     : `<tbody><tr><td>No public items to compare.</td></tr></tbody>`;
@@ -319,7 +324,7 @@ function renderAutomation(a) {
   const comps = a.components || {};
   document.getElementById("bot-score").textContent = score;
   const tierEl = document.getElementById("bot-tier");
-  tierEl.textContent = tier;
+  tierEl.textContent = a.status || tier;
   tierEl.className = `tier tier-${tier.toLowerCase()}`;
   const meter = document.getElementById("bot-meter");
   meter.style.width = `${score}%`;
@@ -328,6 +333,7 @@ function renderAutomation(a) {
   const lk = a.markup_leaks || {}, dp = a.duplicates || {}, ci = a.circadian || {};
   const cd = a.cadence || {}, th = a.thread_depth || {}, tx = a.text_patterns || {};
   const na = (v, fn = (x) => x) => (v === null || v === undefined ? "n/a" : fn(v));
+  const pv = (a.dormant_pivots || []).slice(-1)[0], fc = a.concentration || {}, op = a.off_platform || {};
   const tiles = [
     ["markup_leaks", "Markup / pipeline leaks", `${lk.items || 0}`, `${lk.hits || 0} hits`],
     ["duplicates", "Duplicate ratio", `${dp.ratio_pct || 0}%`, `${dp.duplicated_items || 0}/${dp.eligible || 0} items`],
@@ -337,10 +343,15 @@ function renderAutomation(a) {
     ["thread_depth", "Engagement ratio", na(th.engagement_ratio), `${th.deep_replies || 0} deep · ${th.top_level_comments || 0} top`],
     ["llm_slop", "AI boilerplate", `${tx.slop_items_pct || 0}%`, `${tx.slop_phrase_hits || 0} phrases`],
     ["link_spam", "Bare-link comments", `${tx.link_only_pct || 0}%`, `${tx.link_only_comments || 0} items`],
+    ["dormant_pivot", "Dormant pivot", pv ? `${pv.dormant_days}d silent` : "none",
+      pv ? `then ${pv.civic_share_after_pct}% civic/debate` : ">180d gap + civic surge"],
+    ["topic_concentration", "Top-subreddit share", `${fc.top_share_pct || 0}%`, fc.top_subreddit ? `r/${fc.top_subreddit}` : "—"],
+    ["off_platform", "Off-platform asks", `${op.rate_pct || 0}%`, `${op.items || 0} items · DMs/apps`],
+    [null, "Items analyzed", `${a.items_considered || 0}`, "public text + timing"],
   ];
   document.getElementById("bot-metrics").innerHTML = tiles
     .map(([key, label, value, detail]) => {
-      const pts = comps[key];
+      const pts = key && comps[key];
       return `<div class="stat${pts ? " hot" : ""}">` +
         `<b>${escapeHtml(String(value))}${pts ? `<i class="pts">+${pts}</i>` : ""}</b>` +
         `<span>${label}</span><small>${escapeHtml(String(detail))}</small></div>`;
@@ -352,6 +363,48 @@ function renderAutomation(a) {
   document.getElementById("bot-flags").innerHTML = flags
     .map((f) => `<li class="${clean ? "clean" : "hit"}">${escapeHtml(f)}</li>`)
     .join("");
+}
+
+const BUCKETS = [
+  ["breakout_pct", "Breakout ≥10", "b-break"],
+  ["positive_pct", "Positive 2–9", "b-pos"],
+  ["baseline_pct", "Baseline 1", "b-base"],
+  ["downvoted_pct", "Downvoted ≤0", "b-down"],
+];
+
+function renderReception(r) {
+  const row = (label, s) => s && s.n
+    ? `<tr><td>${label}</td><td>${fmt.format(s.n)}</td><td>${s.median}</td><td>${s.p25} – ${s.p75}</td>` +
+      `<td>${s.trimmed_mean_10}</td><td class="dim">${s.mean}</td></tr>`
+    : `<tr><td>${label}</td><td colspan="5" class="dim">No public ${label.toLowerCase()} in sample</td></tr>`;
+  document.getElementById("reception").innerHTML =
+    `<thead><tr><th>Kind</th><th>N</th><th>Median</th><th>IQR (P25–P75)</th><th>Trimmed mean</th><th>Raw mean</th></tr></thead>` +
+    `<tbody>${row("Comments", r.comments)}${row("Posts", r.posts)}</tbody>`;
+  const b = r.overall_breakdown || {};
+  document.getElementById("reception-bar").innerHTML = BUCKETS
+    .map(([k, , cls]) => `<i class="${cls}" style="width:${Number(b[k]) || 0}%"></i>`).join("");
+  document.getElementById("reception-legend").innerHTML = BUCKETS
+    .map(([k, label, cls]) => `<li><i class="${cls}"></i>${label} <b>${Number(b[k]) || 0}%</b></li>`).join("");
+}
+
+const CIV_CLASS = { "CONSTRUCTIVE": "low", "NEUTRAL / MIXED": "neutral", "COMBATIVE / HOSTILE": "elevated" };
+
+function renderCivility(c) {
+  const score = Math.max(0, Math.min(100, c.civility_score ?? 65));
+  const tier = CIV_CLASS[c.tier] ? c.tier : "NEUTRAL / MIXED";
+  document.getElementById("civ-score").textContent = score;
+  const tierEl = document.getElementById("civ-tier");
+  tierEl.textContent = tier;
+  tierEl.className = `tier tier-${CIV_CLASS[tier]}`;
+  const meter = document.getElementById("civ-meter");
+  meter.style.width = `${score}%`;
+  meter.className = `bot-fill meter-${CIV_CLASS[tier]}`;
+  document.getElementById("civ-metrics").innerHTML = [
+    ["Helpful / constructive", `${c.helpful_rate_pct || 0}%`, `${c.helpful_items || 0} items`, ""],
+    ["Directed hostility", `${c.hostility_rate_pct || 0}%`, `${c.hostile_items || 0} items`, c.hostile_items ? " hot" : ""],
+    ["Items analyzed", `${c.items || 0}`, "still-public text", ""],
+  ].map(([label, value, detail, hot]) =>
+    `<div class="stat${hot}"><b>${value}</b><span>${label}</span><small>${detail}</small></div>`).join("");
 }
 
 function escapeHtml(str) {

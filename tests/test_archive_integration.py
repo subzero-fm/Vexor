@@ -582,7 +582,9 @@ def test_claude_success_pipes_packet_over_stdin_only(claude_on, tmp_path):
     packet = json.loads(rec["stdin"])
     assert set(packet) == {"account", "top_subreddits", "top_scoring", "lowest_scoring",
                            "opinion_samples", "anomalies", "removal_rates", "stylometry",
-                           "automation_signals", "subreddit_matrix", "chronological_eras"}
+                           "cadence_diagnostics", "reception_baseline", "civility_metrics",
+                           "long_form_samples", "subreddit_overlap",
+                           "subreddit_matrix", "chronological_eras"}
     assert INJECTION in rec["stdin"]                             # delivered as data
     assert packet["lowest_scoring"][0]["score"] == -9
 
@@ -1154,7 +1156,7 @@ def _bot_comment(n, ts, body, sub="AskReddit", parent="t3_thread"):
 
 def _signals(comments, submissions=()):
     raw = {"username": "subject", "comments": list(comments), "submissions": list(submissions)}
-    return analyzer.analyze(raw)["automation_signals"]
+    return analyzer.analyze(raw)["cadence_diagnostics"]
 
 
 def _words(rng, k=12):
@@ -1196,6 +1198,7 @@ def test_automation_flags_scripted_duplicate_cron_bot():
     assert {"duplicates", "interval_regularity", "circadian", "thread_depth"} <= set(s["components"])
     assert s["tier"] == "ELEVATED" and s["bot_score"] >= 55
     assert any(f.startswith("Clockwork cadence: inter-item gap CV 0.0") for f in s["flags"])
+    assert s["status"] == "HIGH AUTOMATION / TEMPLATE SIGNALS"
 
 
 def test_automation_flags_24_7_drive_by_commenter():
@@ -1226,7 +1229,8 @@ def test_automation_organic_human_baseline_is_clean():
             start = T0 - (T0 % 86400) + day * 86400 + rng.randint(14, 21) * 3600
             for k in range(rng.randint(1, 4)):
                 parent = "t1_reply" if rng.random() < 0.6 else "t3_post"
-                comments.append(_bot_comment(n, start + k * rng.randint(60, 900), _words(rng), parent=parent))
+                sub = ("books", "cooking", "AskReddit", "running")[n % 4]
+                comments.append(_bot_comment(n, start + k * rng.randint(60, 900), _words(rng), sub=sub, parent=parent))
                 n += 1
     comments.append(_bot_comment(n, T0, "Try:\n\n    <div class='x'></div>\n\nworks for me"))  # indented code
     s = _signals(comments)
@@ -1235,11 +1239,180 @@ def test_automation_organic_human_baseline_is_clean():
     assert s["circadian"]["quiet_window_share_pct"] < 5
     assert s["thread_depth"]["engagement_ratio"] > 0.4
 
-    packet = summarizer.build_packet({"automation_signals": s})
+    packet = summarizer.build_packet({"cadence_diagnostics": s})
     assert "quiet_window_start_utc" not in json.dumps(packet)   # no timezone hint for the model
-    assert packet["automation_signals"]["circadian"]["quiet_window_share_pct"] == s["circadian"]["quiet_window_share_pct"]
+    assert packet["cadence_diagnostics"]["circadian"]["quiet_window_share_pct"] == s["circadian"]["quiet_window_share_pct"]
 
 
 def test_automation_prompt_requests_signal_bullet():
     prompt = summarizer.SYSTEM_PROMPT
     assert "**Automation Signals:**" in prompt and "never which hours" in prompt
+
+
+# ─── cadence diagnostics: template, repetition, pivot, off-platform ──────────
+
+def test_cadence_template_and_json_artifacts_are_counted():
+    rng = random.Random(11)
+    comments = [_bot_comment(i, T0 + i * 7000 + rng.randint(0, 5000), _words(rng),
+                             sub=("books", "running", "cooking")[i % 3]) for i in range(30)]
+    comments += [
+        _bot_comment(200, T0 + 9, '{"comment": "Love this community, so true!"}', sub="books"),
+        _bot_comment(201, T0 + 10, "Hi {{username}}, great post about {{topic}}!", sub="running"),
+        _bot_comment(202, T0 + 11, 'Here is the config: `{"comment": 1}` works', sub="books"),  # inline code
+    ]
+    s = _signals(comments)
+    assert s["markup_leaks"]["items"] == 2 and s["markup_leaks"]["llm_artifacts"] == 3
+    assert s["status"] == "MODERATE PATTERN REPETITION"
+
+
+def test_cadence_duplicate_repetition_flags_moderate_pattern():
+    rng = random.Random(5)
+    ts, comments = T0, []
+    script = "honestly the best budget option is the one i linked last week for sure"
+    for i in range(40):  # one copy-paste answer, human-irregular timing, one community
+        ts += rng.expovariate(1 / 20000) + 600
+        comments.append(_bot_comment(i, ts, script if i % 2 else _words(rng), sub="BuyItForLife", parent="t1_x"))
+    s = _signals(comments)
+    assert s["duplicates"]["duplicated_items"] == 20 and s["duplicates"]["ratio_pct"] == 50.0
+    assert s["components"] == {"duplicates": 20, "topic_concentration": 5}
+    assert s["tier"] == "MODERATE" and s["status"] == "MODERATE PATTERN REPETITION"
+    assert any(f.startswith("Single-topic focus: 100.0% of 40 items in r/buyitforlife") for f in s["flags"])
+
+
+def _pivot_history(after_sub):
+    rng = random.Random(9)
+    comments = [_bot_comment(i, T0 + i * 86400 + rng.randint(0, 40000), _words(rng),
+                             sub=("gardening", "woodworking", "baking")[i % 3], parent="t1_x") for i in range(60)]
+    resume = T0 + 59 * 86400 + 200 * 86400
+    comments += [_bot_comment(100 + i, resume + i * 50000 + rng.randint(0, 9000), _words(rng),
+                              sub=after_sub[i % len(after_sub)], parent="t1_x") for i in range(40)]
+    return _signals(comments)
+
+
+def test_cadence_dormant_pivot_into_civic_subs():
+    s = _pivot_history(("politics", "worldnews"))
+    (pv,) = s["dormant_pivots"]
+    assert pv["dormant_days"] >= 199 and pv["items_first_30d"] >= 30
+    assert pv["civic_share_before_pct"] == 0.0 and pv["civic_share_after_pct"] == 100.0
+    assert s["components"]["dormant_pivot"] == 15
+    assert any(f.startswith(f"Dormant pivot: {pv['dormant_days']} days silent") for f in s["flags"])
+    # Same silence, but the account comes back to its old hobbies: not a pivot.
+    calm = _pivot_history(("gardening", "baking"))
+    assert calm["dormant_pivots"] == [] and "dormant_pivot" not in calm["components"]
+
+
+def test_cadence_off_platform_solicitation():
+    rng = random.Random(4)
+    asks = ["DM me for the price", "message me on telegram for details", "hit me up on WhatsApp", "t.me/dealsnow"]
+    comments = [_bot_comment(i, T0 + i * 9000 + rng.randint(0, 5000), asks[i % 4] if i < 8 else _words(rng),
+                             sub=("deals", "frugal", "gadgets")[i % 3], parent="t1_x") for i in range(40)]
+    comments.append(_bot_comment(99, T0, "Signal boost this, everyone should read it", sub="deals"))
+    s = _signals(comments)
+    assert s["off_platform"] == {"items": 8, "rate_pct": round(100 * 8 / 41, 1)}
+    assert s["components"]["off_platform"] == 15
+
+
+# ─── outlier-resistant reception ─────────────────────────────────────────────
+
+def _post(i, score, status="active"):
+    return {"id": f"p{i}", "subreddit": "books", "title": f"post {i}", "selftext": "", "score": score,
+            "created_utc": float(T0 + i), "permalink": f"https://www.reddit.com/r/books/p{i}",
+            "removal_status": status}
+
+
+def test_reception_median_iqr_and_trimmed_mean():
+    comments = [_c(i, score) for i, score in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 9, 1000])]
+    comments.append(_c(50, 99_999, status="removed_by_mod", body="removed outlier"))  # excluded
+    posts = [_post(1, -5), _post(2, 0), _post(3, 3)]
+    r = analyzer.analyze({"comments": comments, "submissions": posts})["reception_baseline"]
+    c = r["comments"]
+    assert c["n"] == 10 and c["median"] == 5.5
+    assert (c["p25"], c["p75"], c["iqr"]) == (3.2, 7.8, 4.5)        # 3.25 / 7.75, displayed at 1dp
+    assert c["trimmed_mean_10"] == 5.5 and c["mean"] == 104.5         # the viral 1000 is trimmed away
+    assert c["breakdown"] == {"breakout_pct": 10.0, "positive_pct": 80.0, "baseline_pct": 10.0, "downvoted_pct": 0.0}
+    p = r["posts"]
+    assert p["median"] == 0.0 and p["trimmed_mean_10"] == round(-2 / 3, 2)
+    assert p["breakdown"]["downvoted_pct"] == round(200 / 3, 1)
+    assert r["overall_breakdown"]["downvoted_pct"] == round(100 * 2 / 13, 1)
+    assert analyzer._trimmed_mean([]) == 0.0 and analyzer._percentile([7], 0.5) == 7
+
+
+# ─── discourse civility ─────────────────────────────────────────────────────
+
+def _civ(bodies):
+    comments = [_c(i, 1, body=b) for i, b in enumerate(bodies)]
+    return analyzer.analyze({"comments": comments})["civility_metrics"]
+
+
+def test_civility_helpful_vs_directed_hostility():
+    filler = [f"plain neutral remark number {i}" for i in range(7)]
+    helpful = _civ(["Hope this helps!", "Thanks, great point about that", "Here's how I fixed it"] + filler)
+    assert helpful["helpful_rate_pct"] == 30.0 and helpful["hostility_rate_pct"] == 0.0
+    assert helpful["civility_score"] == 86 and helpful["tier"] == "CONSTRUCTIVE"
+
+    hostile = _civ(["You're an idiot", "shut up already", "people like you are morons"] + filler)
+    assert hostile["hostile_items"] == 3 and hostile["civility_score"] == 0
+    assert hostile["tier"] == "COMBATIVE / HOSTILE"
+
+    # Swearing, insults aimed at third parties, and quoted attacks are not directed hostility.
+    neutral = _civ(["the ref was a moron", "this is fucking great", "> you're an idiot\nno need for that"] + filler)
+    assert neutral["hostile_items"] == 0 and neutral["civility_score"] == 65
+    assert neutral["tier"] == "NEUTRAL / MIXED"
+
+
+# ─── per-venue removal rates, long-form, overlap ─────────────────────────────
+
+def test_subreddit_matrix_removal_rates_are_status_counts_only():
+    comments = [_c(i, 2, sub="a", body=f"public words {i}") for i in range(6)]
+    comments += [_c(10 + i, 2, sub="a", status="removed_by_mod", body="MODREMOVED secret") for i in range(2)]
+    comments += [_c(20 + i, 2, sub="a", status="deleted_by_user", body="SELFDELETED secret") for i in range(2)]
+    comments += [_c(30 + i, 2, sub="b", body=f"other words {i}") for i in range(3)]
+    p = analyzer.analyze({"comments": comments})
+    a, b = p["subreddit_matrix"]
+    assert (a["subreddit"], a["items"], a["fetched_items"]) == ("a", 6, 10)
+    assert a["removed_by_mod_pct"] == 20.0 and a["deleted_by_user_pct"] == 20.0
+    assert b["removed_by_mod_pct"] == 0.0 and b["deleted_by_user_pct"] == 0.0
+    blob = json.dumps(summarizer.build_packet(p))
+    assert "MODREMOVED" not in blob and "SELFDELETED" not in blob
+    assert '"removed_by_mod_pct": 20.0' in blob
+
+
+def test_long_form_and_overlap_delta_in_packet():
+    essay = "A detailed walkthrough of soil pH and drainage. " * 15  # ~720 chars
+    comments = [_c(i, 1000, sub="gardening", body=f"popular short note {i}") for i in range(8)]   # fill top 8
+    comments += [_c(10 + i, 1, sub="gardening", body=f"quiet short note {i}") for i in range(10)]  # fill lowest 10
+    comments += [_c(40, 90, sub="gardening", body=essay + " Ask u/Some_Expert for more."),
+                 _c(41, 5, sub="gardening", body="B " + essay),
+                 _c(42, 500, sub="gardening", status="deleted_by_user", body="C " + essay),
+                 _c(43, 5000, sub="gardening", body="D " + essay)]  # already a top-scoring sample
+    raw = {"comments": comments, "interactions": {
+        "users": [{"name": "Third_Party_Person", "count": 9}],
+        "subreddits": [{"name": "Gardening", "count": 80}, {"name": "composting", "count": 30}]}}
+    p = analyzer.analyze(raw)
+    assert p["top_comments"][0]["score"] == 5000
+    assert [lf["score"] for lf in p["long_form_samples"]] == [90, 5]   # deduped; deleted essay excluded
+    assert p["long_form_samples"][0]["date"] == "2023-11-16" and p["long_form_samples"][0]["chars"] > 500
+    pk = summarizer.build_packet(p)
+    assert "Some_Expert" not in pk["long_form_samples"][0]["text"]      # mentions redacted
+    ov = pk["subreddit_overlap"]
+    assert ov["only_all_time"] == ["composting"] and ov["only_recent"] == []
+    assert ov["all_time_top"][0] == {"name": "Gardening", "count": 80}
+    assert "Third_Party_Person" not in json.dumps(pk)                   # no external usernames
+
+
+# ─── cross-thread consistency prompt ─────────────────────────────────────────
+
+def test_consistency_check_prompt_rules():
+    prompt = summarizer.SYSTEM_PROMPT
+    six = prompt[prompt.index("6. A critical-thinking"):prompt.index("Synthesize across")]
+    last_lead = six.index(f"- **{summarizer.QUALITY_LEADS[-1]}:**")
+    assert six.index("**Cross-Thread Consistency:**") > last_lead
+    for rule in ("no guessing or speculation", "dated verbatim quotes",
+                 "ONLY when two\n   dated public quotes directly contradict",
+                 "normal evolution", 'Quote A ("…", YYYY-MM-DD, r/sub) vs Quote B ("…", YYYY-MM-DD, r/sub)',
+                 '"No verified cross-thread contradictions\n   detected in the sampled archive."'):
+        assert rule in six, rule
+    assert '"claims": [...]' in summarizer.MAP_SYSTEM_PROMPT and "verbatim, max 30 words" in summarizer.MAP_SYSTEM_PROMPT
+    # Sections 4 and 5 weave in the new baselines.
+    assert "civility_metrics with numbers" in prompt and "10% trimmed mean per comment/post" in prompt
+    assert "per-venue removed/deleted" in prompt and "cadence_diagnostics with concrete numbers" in prompt

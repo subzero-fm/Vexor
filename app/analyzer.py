@@ -268,8 +268,13 @@ def _top_phrases(token_lists: list[list[str]], k: int = 3) -> list[dict]:
     return [{"phrase": g, "count": c} for g, c in ranked if c >= 2][:k]
 
 
-def _subreddit_matrix(public: list[dict]) -> list[dict]:
-    """How tone and argument habits differ across the top public communities."""
+def _subreddit_matrix(public: list[dict], everything: list[dict] | None = None) -> list[dict]:
+    """How tone and argument habits differ across the top public communities.
+    ``everything`` (all fetched items) feeds per-venue removal/deletion rates:
+    status counts only, never the removed text."""
+    status_by_sub: dict[str, Counter] = defaultdict(Counter)
+    for item in everything or []:
+        status_by_sub[item.get("subreddit") or "unknown"][item.get("removal_status") or "active"] += 1
     by_sub: dict[str, list[dict]] = defaultdict(list)
     for item in public:
         by_sub[item["subreddit"]].append(item)
@@ -287,8 +292,19 @@ def _subreddit_matrix(public: list[dict]) -> list[dict]:
             "argument_marker_rate": round(sum(_has_marker(i["text"]) for i in items) / n, 3),
             "quote_rebuttal_rate": round(sum(_has_rebuttal(i["text"]) for i in items) / n, 3),
             "top_phrases": _top_phrases(tokens),
+            **_venue_removal(status_by_sub.get(name)),
         })
     return rows
+
+
+def _venue_removal(counts: Counter | None) -> dict:
+    total = sum(counts.values()) if counts else 0
+    pct = lambda k: round(100 * counts[k] / total, 1) if total else 0.0
+    return {
+        "fetched_items": total,
+        "removed_by_mod_pct": pct("removed_by_mod"),
+        "deleted_by_user_pct": pct("deleted_by_user"),
+    }
 
 
 def _day(ts: float) -> str:
@@ -604,7 +620,72 @@ def _slop_and_links(public: list[dict]) -> dict:
     }
 
 
-def _automation_signals(comments: list[dict], submissions: list[dict], public: list[dict]) -> dict:
+PIVOT_DORMANT_DAYS = 180
+PIVOT_WINDOW_DAYS = 30
+PIVOT_MIN_ITEMS = 30         # >= 1/day in the first month back = high-frequency
+CONCENTRATION_MIN_ITEMS = 20
+CONCENTRATION_PCT = 70
+# Civic / debate venues where coordinated inauthentic activity concentrates.
+CIVIC_SUBS = {
+    "politics", "worldnews", "news", "politicaldiscussion", "moderatepolitics", "askpolitics",
+    "conservative", "liberal", "democrats", "republican", "libertarian", "progressive",
+    "socialism", "neoliberal", "changemyview", "unpopularopinion", "trueunpopularopinion",
+    "politicalhumor", "geopolitics", "europe", "ukpolitics", "canadapolitics", "australianpolitics",
+    "conspiracy", "askaconservative", "askaliberal", "asktrumpsupporters", "politicalcompassmemes",
+    "anime_titties", "worldpolitics", "economics", "israel", "palestine", "ukraine", "russia",
+    "china", "india", "pakistan", "iran", "politicalopinions", "debatereligion", "atheism",
+}
+_OFF_PLATFORM_RE = re.compile(
+    r"\b(?:dm|pm|message|msg|text|add|contact|hit)\s+me\b"
+    r"|\b(?:telegram|whatsapp|signal|kik|wechat|discord|snapchat)\b[^.!?\n]{0,30}\b(?:me|at|handle|number|id|@)\b"
+    r"|\b(?:on|via|my)\s+(?:telegram|whatsapp|kik|wechat)\b|t\.me/|wa\.me/",
+    re.IGNORECASE,
+)
+STATUS_LABELS = {
+    "LOW": "STANDARD VARIANCE",
+    "MODERATE": "MODERATE PATTERN REPETITION",
+    "ELEVATED": "HIGH AUTOMATION / TEMPLATE SIGNALS",
+}
+
+
+def _dormant_pivots(events: list[tuple[float, str]]) -> list[dict]:
+    """A >180-day silence, then >=1 item/day concentrated in civic/debate subs
+    that barely featured before: the classic resold or reactivated account."""
+    out = []
+    for k in range(len(events) - 1):
+        gap = (events[k + 1][0] - events[k][0]) / 86400
+        if gap <= PIVOT_DORMANT_DAYS:
+            continue
+        resume = events[k + 1][0]
+        after = [sub for ts, sub in events[k + 1:] if ts - resume <= PIVOT_WINDOW_DAYS * 86400]
+        before = [sub for _, sub in events[max(0, k - 49):k + 1]]
+        civic_after = sum(sub in CIVIC_SUBS for sub in after) / len(after)
+        civic_before = sum(sub in CIVIC_SUBS for sub in before) / len(before)
+        if len(after) >= PIVOT_MIN_ITEMS and civic_after >= 0.5 and civic_before < 0.2:
+            out.append({
+                "dormant_days": int(gap),
+                "resumed_on": _utc(resume).date().isoformat(),
+                "items_first_30d": len(after),
+                "civic_share_before_pct": round(100 * civic_before, 1),
+                "civic_share_after_pct": round(100 * civic_after, 1),
+            })
+    return out
+
+
+def _concentration(events: list[tuple[float, str]]) -> dict:
+    counts = Counter(sub for _, sub in events)
+    if not counts:
+        return {"top_subreddit": None, "top_share_pct": 0.0, "items": 0}
+    sub, n = counts.most_common(1)[0]
+    return {"top_subreddit": sub, "top_share_pct": round(100 * n / len(events), 1), "items": len(events)}
+
+
+def _off_platform(public: list[dict]) -> dict:
+    hits = sum(1 for i in public if _OFF_PLATFORM_RE.search(_strip_code(i["text"])))
+    return {"items": hits, "rate_pct": round(100 * hits / len(public), 1) if public else 0.0}
+
+
+def _cadence_diagnostics(comments: list[dict], submissions: list[dict], public: list[dict]) -> dict:
     timestamps = [float(i.get("created_utc") or 0) for i in (*comments, *submissions)]
     timestamps = [t for t in timestamps if t]
     leaks = _markup_leaks(public)
@@ -613,6 +694,13 @@ def _automation_signals(comments: list[dict], submissions: list[dict], public: l
     cad = _cadence(timestamps)
     depth = _thread_depth(comments, submissions)
     text = _slop_and_links(public)
+    events = sorted(
+        (float(i.get("created_utc") or 0), (i.get("subreddit") or "unknown").lower())
+        for i in (*comments, *submissions) if i.get("created_utc")
+    )
+    pivots = _dormant_pivots(events)
+    focus = _concentration(events)
+    offp = _off_platform(public)
 
     points: dict[str, int] = {}
     flags: list[str] = []
@@ -659,6 +747,21 @@ def _automation_signals(comments: list[dict], submissions: list[dict], public: l
         points["link_spam"] = 10 if text["link_only_pct"] >= 40 else 6
         flags.append(f"Link-drop pattern: {text['link_only_comments']} comments ({text['link_only_pct']}%) are a bare URL")
 
+    if pivots:
+        points["dormant_pivot"] = 15
+        pv = pivots[-1]
+        flags.append(f"Dormant pivot: {pv['dormant_days']} days silent, then {pv['items_first_30d']} items in 30 days "
+                     f"from {pv['resumed_on']}, {pv['civic_share_after_pct']}% in civic/debate subs "
+                     f"(was {pv['civic_share_before_pct']}%)")
+
+    if focus["items"] >= CONCENTRATION_MIN_ITEMS and focus["top_share_pct"] > CONCENTRATION_PCT:
+        points["topic_concentration"] = 5
+        flags.append(f"Single-topic focus: {focus['top_share_pct']}% of {focus['items']} items in r/{focus['top_subreddit']}")
+
+    if offp["items"] >= 3 and offp["rate_pct"] >= 5:
+        points["off_platform"] = 15 if offp["rate_pct"] >= 15 else 10
+        flags.append(f"Off-platform solicitation: {offp['items']} items ({offp['rate_pct']}%) push to DMs or outside apps")
+
     score = min(100, sum(points.values()))
     tier = "ELEVATED" if score >= TIER_ELEVATED else "MODERATE" if score >= TIER_MODERATE else "LOW"
     if leaks["items"] and tier == "LOW":
@@ -666,6 +769,7 @@ def _automation_signals(comments: list[dict], submissions: list[dict], public: l
     return {
         "bot_score": score,
         "tier": tier,
+        "status": STATUS_LABELS[tier],
         "flags": flags or [CLEAN_FLAG],
         "components": points,
         "items_considered": len(timestamps),
@@ -675,7 +779,142 @@ def _automation_signals(comments: list[dict], submissions: list[dict], public: l
         "cadence": cad,
         "thread_depth": depth,
         "text_patterns": text,
+        "dormant_pivots": pivots,
+        "concentration": focus,
+        "off_platform": offp,
     }
+
+
+# ─── outlier-resistant reception ─────────────────────────────────────────────
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """Linear interpolation between closest ranks (numpy's default)."""
+    if not sorted_vals:
+        return 0.0
+    pos = (len(sorted_vals) - 1) * q
+    lo, hi = math.floor(pos), math.ceil(pos)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def _trimmed_mean(sorted_vals: list[float], frac: float = 0.1) -> float:
+    """Mean after dropping floor(n*frac) values from each end."""
+    if not sorted_vals:
+        return 0.0
+    k = int(len(sorted_vals) * frac)
+    kept = sorted_vals[k:len(sorted_vals) - k] or sorted_vals
+    return sum(kept) / len(kept)
+
+
+def _reception_breakdown(scores: list[int]) -> dict:
+    n = len(scores)
+    pct = lambda c: round(100 * c / n, 1) if n else 0.0
+    return {
+        "breakout_pct": pct(sum(1 for x in scores if x >= 10)),
+        "positive_pct": pct(sum(1 for x in scores if 2 <= x <= 9)),
+        "baseline_pct": pct(sum(1 for x in scores if x == 1)),
+        "downvoted_pct": pct(sum(1 for x in scores if x <= 0)),
+    }
+
+
+def _score_summary(scores: list[int]) -> dict:
+    vals = sorted(scores)
+    p25, p75 = _percentile(vals, 0.25), _percentile(vals, 0.75)
+    return {
+        "n": len(vals),
+        "median": round(_percentile(vals, 0.5), 1),
+        "p25": round(p25, 1),
+        "p75": round(p75, 1),
+        "iqr": round(p75 - p25, 1),
+        "trimmed_mean_10": round(_trimmed_mean(vals), 2),
+        "mean": round(sum(vals) / len(vals), 2) if vals else 0.0,
+        "breakdown": _reception_breakdown(vals),
+    }
+
+
+def _reception_baseline(public: list[dict]) -> dict:
+    """Typical reception, robust to one viral hit or one pile-on: medians,
+    IQR and 10% trimmed means for still-public comments and posts."""
+    comments = [i["score"] for i in public if i["kind"] == "comment"]
+    posts = [i["score"] for i in public if i["kind"] == "post"]
+    return {
+        "comments": _score_summary(comments),
+        "posts": _score_summary(posts),
+        "overall_breakdown": _reception_breakdown(comments + posts),
+    }
+
+
+# ─── discourse civility & helpfulness ────────────────────────────────────────
+
+HELPFUL_PATTERNS = (
+    r"hope (?:this|that) helps", r"you'?ve got this", r"great (?:point|question)", r"happy to help",
+    r"here'?s how", r"thank(?:s| you)\b", r"glad (?:to|i could) help", r"good luck", r"feel free to",
+    r"you can (?:try|use|check)", r"i'?d recommend", r"one thing that helped", r"welcome to",
+    r"don'?t give up", r"you'?re not alone", r"that'?s a (?:fair|good) point", r"well said",
+)
+_HELPFUL_RE = re.compile(r"\b(?:" + "|".join(HELPFUL_PATTERNS) + r")", re.IGNORECASE)
+_INSULT = (r"idiot|moron|stupid|pathetic|clown|imbecile|loser|braindead|brain-dead|dumbass|"
+           r"retard(?:ed)?|delusional|worthless|garbage human|troglodyte|cretin|halfwit|dimwit")
+# Directed = aimed at the reader: "you're an idiot", "you moron", "your pathetic take",
+# "shut up". Plain swearing ("this is fucking great") and insults aimed at third
+# parties ("the ref was a moron") don't count.
+_HOSTILE_RES = (
+    re.compile(r"\byou(?:'re|\s+are|r|\s+r)\s+(?:such\s+)?(?:an?\s+|the\s+)?(?:\w+\s+)?(?:" + _INSULT + r")s?\b", re.IGNORECASE),
+    re.compile(r"\byou\s+(?:absolute\s+|fucking\s+|stupid\s+|little\s+)?(?:" + _INSULT + r")s?\b", re.IGNORECASE),
+    re.compile(r"\byour\s+(?:\w+\s+)?(?:" + _INSULT + r")s?\b", re.IGNORECASE),
+    re.compile(r"\b(?:" + _INSULT + r")s?\s+like\s+you\b", re.IGNORECASE),
+    re.compile(r"\blike\s+you\s+(?:are|r)\s+(?:all\s+)?(?:\w+\s+)?(?:" + _INSULT + r")s?\b", re.IGNORECASE),
+    re.compile(r"\bshut\s+(?:the\s+fuck\s+|tf\s+)?up\b|\bstfu\b|\bnobody\s+asked\s+you\b|\bget\s+a\s+brain\b", re.IGNORECASE),
+)
+CIVILITY_BASELINE = 65
+
+
+def _civility(public: list[dict]) -> dict:
+    n = len(public)
+    helpful = hostile = 0
+    for i in public:
+        own = _own_words(i["text"])  # quoted lines are someone else's words
+        helpful += bool(_HELPFUL_RE.search(own))
+        hostile += any(rx.search(own) for rx in _HOSTILE_RES)
+    help_pct = 100 * helpful / n if n else 0.0
+    host_pct = 100 * hostile / n if n else 0.0
+    # 65 = neutral. Each point of helpful share adds 0.7 (capped at +35); each
+    # point of directed hostility costs 2.5, so 1 attack in 10 items ≈ -25.
+    score = round(max(0, min(100, CIVILITY_BASELINE + min(35, 0.7 * help_pct) - 2.5 * host_pct)))
+    tier = "CONSTRUCTIVE" if score >= 72 else "NEUTRAL / MIXED" if score >= 45 else "COMBATIVE / HOSTILE"
+    return {
+        "items": n,
+        "helpful_items": helpful,
+        "hostile_items": hostile,
+        "helpful_rate_pct": round(help_pct, 1),
+        "hostility_rate_pct": round(host_pct, 1),
+        "civility_score": score,
+        "tier": tier,
+    }
+
+
+# ─── long-form excerpts ──────────────────────────────────────────────────────
+
+LONG_FORM_MIN_CHARS = 500
+LONG_FORM_LIMIT = 5
+LONG_FORM_EXCERPT_CHARS = 1200
+
+
+def _long_form(public: list[dict], exclude: set[str]) -> list[dict]:
+    """Highest-scoring >500-char public items not already sampled elsewhere."""
+    rows = sorted((i for i in public if len(i["text"]) > LONG_FORM_MIN_CHARS and _sample_key(i) not in exclude),
+                  key=lambda i: (-i["score"], -i["created_utc"]))[:LONG_FORM_LIMIT]
+    out = []
+    for i in rows:
+        text = " ".join(i["text"].split())
+        out.append({
+            "kind": i["kind"],
+            "subreddit": i["subreddit"],
+            "score": i["score"],
+            "date": _day(i["created_utc"]) if i["created_utc"] else None,
+            "chars": len(i["text"]),
+            "text": text if len(text) <= LONG_FORM_EXCERPT_CHARS else text[:LONG_FORM_EXCERPT_CHARS].rstrip() + "…",
+        })
+    return out
 
 
 def analyze(raw: dict) -> dict:
@@ -776,12 +1015,15 @@ def analyze(raw: dict) -> dict:
         "interactions": _interactions(raw, ranked_subs),
         "controversial_samples": controversial,
         "opinion_samples": opinions,
-        "subreddit_matrix": _subreddit_matrix(public),
+        "subreddit_matrix": _subreddit_matrix(public, [*comments, *submissions]),
+        "reception_baseline": _reception_baseline(public),
+        "civility_metrics": _civility(public),
+        "long_form_samples": _long_form(public, shown | {_sample_key(o) for o in opinions}),
         "chronological_eras": _chronological_eras(public),
         "public_item_count": len(public),
         "behavioral_anomalies": _behavioral_anomalies(comments, submissions),
         "stylometry": _stylometry(public),
-        "automation_signals": _automation_signals(comments, submissions, public),
+        "cadence_diagnostics": _cadence_diagnostics(comments, submissions, public),
         "arctic_down": bool(raw.get("arctic_down")),
         "is_mod": raw.get("is_mod", False),
         "is_gold": raw.get("is_gold", False),

@@ -42,7 +42,7 @@
         `Y'                                    ,d8'
                                               ;:"</pre>
       </div>
-      <p class="lede">» Pull an account’s public posts and comments, then sketch who they look like on Reddit — not who they are in real life.</p>
+      <p class="lede">» Multi-archive Reddit behavioral profiling, rhetorical forensics, and cadence telemetry — zero API keys required.</p>
     </header>
 
     <main class="deck">
@@ -125,11 +125,11 @@
         </div>
 
         <section class="panel bot-card">
-          <h3>Automation // Bot signal telemetry</h3>
+          <h3>Bot &amp; inauthenticity telemetry</h3>
           <div class="bot-head">
             <div class="bot-readout">
               <b id="bot-score">0</b><span>/100</span>
-              <em id="bot-tier" class="tier tier-low">LOW</em>
+              <em id="bot-tier" class="tier tier-low">STANDARD VARIANCE</em>
             </div>
             <div class="bot-meter" aria-hidden="true">
               <div id="bot-meter" class="bot-fill"></div>
@@ -142,6 +142,32 @@
           <p class="hint">Heuristic signals, not proof. Copy-paste answers, night shifts, and power users trip single layers; the score counts how many independent layers agree.</p>
         </section>
 
+        <div class="grid">
+          <section class="panel reception-card">
+            <h3>Reception baseline</h3>
+            <div class="table-scroll"><table id="reception" class="matrix recep"></table></div>
+            <div class="rbar" id="reception-bar" aria-hidden="true"></div>
+            <ul class="rlegend" id="reception-legend"></ul>
+            <p class="hint">Median, IQR and 10% trimmed mean resist a single viral hit or pile-on. Still-public items only.</p>
+          </section>
+          <section class="panel civility-card">
+            <h3>Discourse civility &amp; helpfulness</h3>
+            <div class="bot-head">
+              <div class="bot-readout">
+                <b id="civ-score">65</b><span>/100</span>
+                <em id="civ-tier" class="tier tier-neutral">NEUTRAL / MIXED</em>
+              </div>
+              <div class="bot-meter" aria-hidden="true">
+                <div id="civ-meter" class="bot-fill meter-neutral"></div>
+                <i class="bot-tick" style="left:45%"><span>MIXED</span></i>
+                <i class="bot-tick" style="left:72%"><span>CONSTR</span></i>
+              </div>
+            </div>
+            <div class="stats civ-metrics" id="civ-metrics"></div>
+            <p class="hint">65 = neutral. Hostility counts only attacks aimed at another user (“you’re an idiot”, “shut up”), not swearing, insults about third parties, or quoted lines.</p>
+          </section>
+        </div>
+
         <section class="voice panel">
           <h3>Voice &amp; tone</h3>
           <div class="stats tone" id="tone"></div>
@@ -152,7 +178,7 @@
         <section class="matrix-wrap panel">
           <h3>Tone by community</h3>
           <div class="table-scroll"><table id="matrix" class="matrix"></table></div>
-          <p class="hint">Top 5 communities by public items. Argument = share of items with value/argument markers; rebuttal = share quoting someone with “&gt;”.</p>
+          <p class="hint">Top 5 communities by public items. Argument = share of items with value/argument markers; rebuttal = share quoting someone with “&gt;”. Mod-removed / self-deleted = share of everything fetched in that community (status counts only; the text is never read).</p>
         </section>
 
         <section class="eras-wrap panel">
